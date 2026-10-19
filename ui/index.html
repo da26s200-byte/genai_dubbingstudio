@@ -1,0 +1,629 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dubbing Studio</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 1500px; margin: 40px auto; padding: 0 16px; }
+  h1 { font-size: 1.4rem; }
+  #drop { border: 2px dashed #888; border-radius: 8px; padding: 32px; text-align: center; color: #555; }
+  #controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-top: 16px; }
+  #controls label { font-size: 0.9rem; color: #444; }
+  select { margin-left: 6px; padding: 8px; }
+  button { padding: 8px 16px; }
+  #status { margin-top: 16px; font-size: 0.95rem; }
+  .result { margin-top: 20px; }
+  .result audio { width: 100%; margin-top: 4px; }
+
+  #layout { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) minmax(0, 1fr); gap: 20px; margin-top: 24px; }
+  @media (max-width: 1000px) { #layout { grid-template-columns: 1fr; } }
+  #video { width: 100%; background: #000; border-radius: 6px; }
+  #audioSwitch { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; font-size: 0.9rem; }
+  #audioSwitch button { padding: 6px 12px; border: 1px solid #aaa; background: #fff; border-radius: 4px; cursor: pointer; }
+  #audioSwitch button.on { background: #2f7de1; border-color: #2f7de1; color: #fff; }
+  #audioSwitch button:disabled { opacity: 0.5; cursor: default; }
+  .subcol { display: flex; flex-direction: column; min-width: 0; }
+  .subcol h2 { font-size: 1rem; margin: 0 0 8px; }
+  .now { padding: 10px 12px; border-radius: 6px; background: #f2f2f2; font-weight: 600; min-height: 1.2em; }
+  .now-text { font-weight: 400; font-size: 1.15rem; margin-top: 6px; line-height: 1.4; }
+  .subs { margin-top: 12px; overflow-y: auto; max-height: 480px; border: 1px solid #ddd; border-radius: 6px; }
+  .subs .empty { padding: 12px; color: #777; font-size: 0.9rem; }
+  .sub { padding: 8px 12px; border-left: 4px solid var(--c, #888); border-bottom: 1px solid #eee; cursor: pointer; font-size: 0.9rem; }
+  .sub:hover { background: #fafafa; }
+  .sub.active { background: #fff6d6; font-weight: 600; }
+  .sub .text { font-weight: 400; margin-top: 2px; color: #333; }
+  .sub .text.failed { color: #999; font-style: italic; }
+
+  #debugBtn { margin-left: auto; }
+  #debugPanel { margin-top: 16px; padding: 12px; border: 1px solid #c9c9c9; border-radius: 6px; background: #fafafa; font-size: 0.85rem; }
+  #debugPanel h3 { margin: 0 0 8px; font-size: 0.95rem; }
+  .debug-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 10px; }
+  .debug-params { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 8px 16px; margin-bottom: 10px; }
+  .debug-params label { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .debug-params input { width: 80px; padding: 4px; }
+  .debug-params input.changed { background: #fff6d6; }
+  #debugSummary { margin-bottom: 8px; }
+  .debug-table-wrap { max-height: 320px; overflow: auto; border: 1px solid #ddd; background: #fff; }
+  #debugTable { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  #debugTable th, #debugTable td { padding: 4px 8px; border-bottom: 1px solid #eee; text-align: right; white-space: nowrap; }
+  #debugTable th { position: sticky; top: 0; background: #f2f2f2; }
+  #debugTable tr.row { cursor: pointer; }
+  #debugTable tr.row:hover { background: #f5f9ff; }
+  #debugTable td.hot { color: #c0392b; font-weight: 600; }
+  #debugTable td.err { color: #999; text-align: left; font-style: italic; }
+</style>
+</head>
+<body>
+  <h1>Dubbing Studio</h1>
+  <div id="drop">
+    <input type="file" id="fileInput" accept="video/*">
+  </div>
+  <div id="controls">
+    <label>Video language
+      <select id="langSelect"><option value="">Select…</option></select>
+    </label>
+    <label>Translate to
+      <select id="targetSelect"><option value="">Select…</option></select>
+    </label>
+    <label>Voice
+      <select id="voiceSelect" disabled><option value="">Auto (one per speaker)</option></select>
+    </label>
+    <label>Style
+      <select id="styleSelect"><option value="">Neutral</option></select>
+    </label>
+    <button id="uploadBtn" disabled>Upload &amp; Process</button>
+    <button id="debugBtn" type="button">Debug</button>
+  </div>
+  <div id="status"></div>
+
+  <div id="debugPanel" hidden>
+    <h3>Dub fitting — debug (re-fits stored TTS clips; no API requests)</h3>
+    <div class="debug-row">
+      <label>Run <select id="debugJob"></select></label>
+      <button id="debugLoad" type="button">Load run</button>
+      <span id="debugInfo"></span>
+    </div>
+    <div id="debugParams" class="debug-params"></div>
+    <div class="debug-row">
+      <button id="debugRefit" type="button" disabled>Refit</button>
+      <button id="debugReset" type="button" disabled>Reset to defaults</button>
+      <label><input type="checkbox" id="debugVideo"> also rebuild dubbed.mp4</label>
+      <span id="debugLinks"></span>
+    </div>
+    <div id="debugSummary"></div>
+    <div class="debug-table-wrap"><table id="debugTable"></table></div>
+  </div>
+
+  <div id="layout" hidden>
+    <div id="left">
+      <div id="audioSwitch">
+        <span>Audio:</span>
+        <button data-mode="original" class="on">Original</button>
+        <button data-mode="translated" disabled title="Available after processing">Translated</button>
+      </div>
+      <video id="video" controls></video>
+      <audio id="dubAudio" preload="auto"></audio>
+      <div id="results"></div>
+    </div>
+    <div class="subcol" id="origCol">
+      <h2>Original</h2>
+      <div class="now"><div class="now-label">—</div><div class="now-text"></div></div>
+      <div class="subs"></div>
+    </div>
+    <div class="subcol" id="transCol">
+      <h2>Translated</h2>
+      <div class="now"><div class="now-label">—</div><div class="now-text"></div></div>
+      <div class="subs"></div>
+    </div>
+  </div>
+
+<script>
+const fileInput = document.getElementById('fileInput');
+const uploadBtn = document.getElementById('uploadBtn');
+const statusEl = document.getElementById('status');
+const resultsEl = document.getElementById('results');
+const layoutEl = document.getElementById('layout');
+const videoEl = document.getElementById('video');
+const langSelect = document.getElementById('langSelect');
+const targetSelect = document.getElementById('targetSelect');
+const voiceSelect = document.getElementById('voiceSelect');
+const styleSelect = document.getElementById('styleSelect');
+const dubAudio = document.getElementById('dubAudio');
+const modeButtons = document.querySelectorAll('#audioSwitch button');
+const translatedBtn = document.querySelector('#audioSwitch button[data-mode="translated"]');
+
+const COLORS = ['#2f7de1', '#e1572f', '#2fa84f', '#a02fe1', '#e1a82f', '#2fc4c4'];
+
+// Each subtitle column: cell(c) returns [text, extra class, tooltip]
+const columns = [
+  {
+    el: document.getElementById('origCol'),
+    empty: 'Upload the video to see the transcript.',
+    cell: c => c.error ? ['(transcription failed)', 'failed', c.error] : [c.text || '', '', ''],
+  },
+  {
+    el: document.getElementById('transCol'),
+    empty: 'Translated subtitles appear here after processing.',
+    cell: c => {
+      if (c.translation_error) return ['(translation failed)', 'failed', c.translation_error];
+      if (c.error) return ['(no transcript)', 'failed', ''];
+      return [c.translation || '', '', ''];
+    },
+  },
+];
+for (const col of columns) {
+  col.nowLabel = col.el.querySelector('.now-label');
+  col.nowText = col.el.querySelector('.now-text');
+  col.list = col.el.querySelector('.subs');
+  col.rows = [];
+}
+
+let chunks = [];
+let activeIdx = -1;
+let videoUrl = null;
+
+// Audio switch. Browsers can't reliably pick an audio track inside a video, so "Translated"
+// mutes the video and plays dubbed_audio.wav in a hidden <audio> kept in sync with it.
+let audioMode = 'original';
+
+function syncDub(force) {
+  if (audioMode !== 'translated') return;
+  if (force || Math.abs(dubAudio.currentTime - videoEl.currentTime) > 0.25) {
+    dubAudio.currentTime = videoEl.currentTime;
+  }
+}
+
+function playDub() {
+  if (audioMode !== 'translated') return;
+  syncDub(true);
+  dubAudio.play().catch(() => {});
+}
+
+function setAudioMode(mode) {
+  audioMode = mode;
+  for (const b of modeButtons) b.classList.toggle('on', b.dataset.mode === mode);
+  if (mode === 'translated') {
+    videoEl.muted = true;
+    dubAudio.volume = videoEl.volume;
+    dubAudio.playbackRate = videoEl.playbackRate;
+    if (!videoEl.paused) playDub(); else syncDub(true);
+  } else {
+    dubAudio.pause();
+    videoEl.muted = false;
+  }
+}
+
+function resetDub() {
+  setAudioMode('original');
+  translatedBtn.disabled = true;
+  dubAudio.removeAttribute('src');
+  dubAudio.load();
+}
+
+for (const b of modeButtons) {
+  b.addEventListener('click', () => { if (!b.disabled) setAudioMode(b.dataset.mode); });
+}
+videoEl.addEventListener('play', playDub);
+videoEl.addEventListener('playing', playDub);
+videoEl.addEventListener('pause', () => dubAudio.pause());
+videoEl.addEventListener('waiting', () => dubAudio.pause());
+videoEl.addEventListener('seeked', () => syncDub(true));
+videoEl.addEventListener('timeupdate', () => syncDub(false));
+videoEl.addEventListener('ratechange', () => { dubAudio.playbackRate = videoEl.playbackRate; });
+videoEl.addEventListener('volumechange', () => {
+  dubAudio.volume = videoEl.volume;
+  // in Translated mode the video's own sound must stay off
+  if (audioMode === 'translated' && !videoEl.muted) videoEl.muted = true;
+});
+// a new dub source (e.g. after a debug refit) has to pick up where the video is
+dubAudio.addEventListener('loadedmetadata', () => {
+  if (audioMode !== 'translated') return;
+  if (videoEl.paused) syncDub(true); else playDub();
+});
+
+function fmt(t) {
+  const m = Math.floor(t / 60);
+  const s = (t - m * 60).toFixed(1).padStart(4, '0');
+  return `${m}:${s}`;
+}
+
+function label(c) {
+  return `Speaker #${c.speaker} [${fmt(c.start)}-${fmt(c.end)}]`;
+}
+
+function refreshUploadBtn() {
+  uploadBtn.disabled = !(fileInput.files.length && langSelect.value && targetSelect.value);
+}
+
+function fillSelect(select, langs) {
+  for (const { code, name } of langs) {
+    const opt = document.createElement('option');
+    opt.value = code;
+    opt.textContent = name;
+    select.appendChild(opt);
+  }
+}
+
+fetch('/languages')
+  .then(res => res.json())
+  .then(langs => {
+    fillSelect(langSelect, langs.asr);
+    fillSelect(targetSelect, langs.translation);
+  })
+  .catch(err => { statusEl.textContent = 'Could not load languages: ' + err.message; });
+
+// Voice / style options. The voice list follows the target language; the chosen voice is used for
+// Speaker #1 and the other speakers get distinct voices automatically.
+let ttsOptions = null;
+
+fetch('/tts-options')
+  .then(res => res.json())
+  .then(opts => {
+    ttsOptions = opts;
+    for (const style of opts.styles) {
+      const opt = document.createElement('option');
+      opt.value = style;
+      opt.textContent = style;
+      styleSelect.appendChild(opt);
+    }
+    refreshVoices();
+  })
+  .catch(err => { statusEl.textContent = 'Could not load voices: ' + err.message; });
+
+function refreshVoices() {
+  const lang = targetSelect.value;
+  voiceSelect.innerHTML = '<option value="">Auto (one per speaker)</option>';
+  voiceSelect.disabled = !(ttsOptions && lang);
+  if (voiceSelect.disabled) return;
+
+  const own = ttsOptions.voices[lang];
+  const voices = own || ttsOptions.voices[ttsOptions.fallback_lang];
+  const group = document.createElement('optgroup');
+  group.label = own ? 'Speaker #1 voice' : 'Speaker #1 voice (no voices of its own; Hindi voices)';
+  for (const [gender, names] of [['female', voices.female], ['male', voices.male]]) {
+    for (const name of names) {
+      const opt = document.createElement('option');
+      opt.value = name;
+      opt.textContent = `${name} (${gender})`;
+      group.appendChild(opt);
+    }
+  }
+  voiceSelect.appendChild(group);
+}
+
+langSelect.addEventListener('change', refreshUploadBtn);
+targetSelect.addEventListener('change', () => {
+  refreshVoices();
+  refreshUploadBtn();
+});
+
+fileInput.addEventListener('change', () => {
+  const file = fileInput.files[0];
+  refreshUploadBtn();
+  if (!file) return;
+  if (videoUrl) URL.revokeObjectURL(videoUrl);
+  videoUrl = URL.createObjectURL(file);
+  videoEl.src = videoUrl;
+  layoutEl.hidden = false;
+  resetDub();
+  renderChunks([]);
+});
+
+function renderChunks(list) {
+  chunks = list;
+  activeIdx = -1;
+
+  for (const col of columns) {
+    col.rows = [];
+    col.list.innerHTML = '';
+    col.nowLabel.textContent = '—';
+    col.nowText.textContent = '';
+
+    if (!list.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = col.empty;
+      col.list.appendChild(empty);
+      continue;
+    }
+
+    for (const c of list) {
+      const row = document.createElement('div');
+      row.className = 'sub';
+      row.style.setProperty('--c', COLORS[(c.speaker - 1) % COLORS.length]);
+      const head = document.createElement('div');
+      head.textContent = label(c);
+      row.appendChild(head);
+      const [t, cls, title] = col.cell(c);
+      const text = document.createElement('div');
+      text.className = cls ? `text ${cls}` : 'text';
+      text.textContent = t;
+      if (title) text.title = title;
+      row.appendChild(text);
+      row.addEventListener('click', () => {
+        videoEl.currentTime = c.start;
+        update();
+      });
+      col.list.appendChild(row);
+      col.rows.push(row);
+    }
+  }
+}
+
+function update() {
+  const t = videoEl.currentTime;
+  const idx = chunks.findIndex(c => t >= c.start && t < c.end);
+  if (idx === activeIdx) return;
+
+  for (const col of columns) {
+    if (activeIdx >= 0) col.rows[activeIdx].classList.remove('active');
+    if (idx >= 0) {
+      col.rows[idx].classList.add('active');
+      col.rows[idx].scrollIntoView({ block: 'nearest' });
+      col.nowLabel.textContent = label(chunks[idx]);
+      col.nowText.textContent = col.cell(chunks[idx])[0];
+    } else {
+      col.nowLabel.textContent = '—';
+      col.nowText.textContent = '';
+    }
+  }
+  activeIdx = idx;
+}
+
+videoEl.addEventListener('timeupdate', update);
+videoEl.addEventListener('seeked', update);
+
+uploadBtn.addEventListener('click', async () => {
+  const file = fileInput.files[0];
+  if (!file) return;
+
+  uploadBtn.disabled = true;
+  resultsEl.innerHTML = '';
+  resetDub();
+  renderChunks([]);
+  statusEl.textContent = 'Uploading and processing… this may take a while.';
+
+  const formData = new FormData();
+  formData.append('file', file);
+  formData.append('language', langSelect.value);
+  formData.append('target_language', targetSelect.value);
+  formData.append('voice', voiceSelect.value);
+  formData.append('style', styleSelect.value);
+
+  try {
+    const res = await fetch('/upload', { method: 'POST', body: formData });
+    const data = await res.json();
+
+    if (!res.ok) {
+      statusEl.textContent = 'Error: ' + (data.detail || res.statusText);
+      return;
+    }
+
+    statusEl.textContent =
+      `Done: separation ${data.elapsed_seconds}s, diarization ${data.diarization_seconds}s, ` +
+      `ASR ${data.asr_seconds}s` + (data.asr_failed ? ` (${data.asr_failed} failed)` : '') +
+      `, translation ${data.translation_seconds}s in ${data.translation_requests} request(s)` +
+      (data.translation_failed ? ` (${data.translation_failed} failed)` : '') +
+      `, TTS ${data.tts_seconds}s` + (data.tts_failed ? ` (${data.tts_failed} failed)` : '') +
+      `, dubbing ${data.dub_seconds}s` + (data.dub.failed ? ` (${data.dub.failed} failed)` : '') +
+      `, ${data.num_speakers} speaker(s), ${data.chunks.length} chunks`;
+    dubAudio.src = data.dubbed_audio_url;
+    translatedBtn.disabled = false;
+    translatedBtn.title = '';
+    resultsEl.innerHTML = `
+      <div class="result">
+        <strong>Dubbed</strong>
+        <a href="${data.dubbed_video_url}" download>dubbed.mp4 (both audio tracks)</a> |
+        <a href="${data.dubbed_audio_url}" download>dubbed_audio.wav</a> |
+        <a href="${data.dubbed_vocals_url}" download>dubbed_vocals.wav</a>
+      </div>
+      <div class="result">
+        <strong>Vocals</strong>
+        <audio controls src="${data.vocals_url}"></audio>
+        <a href="${data.vocals_url}" download>Download</a>
+      </div>
+      <div class="result">
+        <strong>Background noise</strong>
+        <audio controls src="${data.bg_noise_url}"></audio>
+        <a href="${data.bg_noise_url}" download>Download</a>
+      </div>
+      <div class="result">
+        <a href="${data.diarization_url}" download>diarization.json</a> |
+        <a href="${data.chunks_url}" download>chunks.json</a> |
+        <a href="${data.pauses_url}" download>pauses.json</a>
+      </div>
+    `;
+    renderChunks(data.chunks);
+    update();
+  } catch (err) {
+    statusEl.textContent = 'Error: ' + err.message;
+  } finally {
+    refreshUploadBtn();
+  }
+});
+
+// --- Debug panel: load a finished run, change the dub-fitting params, re-fit from the stored TTS clips ---
+
+const debugBtn = document.getElementById('debugBtn');
+const debugPanel = document.getElementById('debugPanel');
+const debugJob = document.getElementById('debugJob');
+const debugLoad = document.getElementById('debugLoad');
+const debugInfo = document.getElementById('debugInfo');
+const debugParams = document.getElementById('debugParams');
+const debugRefit = document.getElementById('debugRefit');
+const debugReset = document.getElementById('debugReset');
+const debugVideo = document.getElementById('debugVideo');
+const debugLinks = document.getElementById('debugLinks');
+const debugSummary = document.getElementById('debugSummary');
+const debugTable = document.getElementById('debugTable');
+
+const PARAM_INFO = {
+  silence_db: ['TTS silence (dB)', "Frames this far below the clip's speech level count as silence"],
+  min_gap: ['Min pause (s)', 'Silent stretches at least this long are pauses, including gaps between words'],
+  compress_factor: ['Pause compress max (×)', 'A pause can shrink to 1/× of its length'],
+  compress_max_cut: ['Pause max cut (s)', 'A pause loses at most this much when compressed'],
+  borrow_max: ['Borrow silence (s/side)', 'How far a chunk may run into the silence after / before its slot'],
+  speed_quantile: ['Global speed quantile', 'Global speed = this quantile of the speeds chunks need (1 = the highest)'],
+  max_speed: ['Max speed (×)', 'Cap on the global and per-chunk speed-up; beyond it the clip is cut'],
+  stretch_power: ['Stretch power', 'Pauses in short clips grow by k · p^power (2 = quadratic)'],
+  stretch_max_pause: ['Stretch max pause (s)', 'No pause is stretched beyond this'],
+};
+
+let debugState = null;  // {job_id, defaults}
+
+debugBtn.addEventListener('click', async () => {
+  debugPanel.hidden = !debugPanel.hidden;
+  if (debugPanel.hidden || debugJob.options.length) return;
+  try {
+    const runs = await (await fetch('/debug/jobs')).json();
+    for (const r of runs) {
+      const opt = document.createElement('option');
+      opt.value = r.job_id;
+      opt.textContent = `${r.modified.replace('T', ' ')} — ${r.job_id.slice(0, 8)} (${r.chunks} chunks)`;
+      debugJob.appendChild(opt);
+    }
+    debugInfo.textContent = runs.length ? '' : 'No finished runs with TTS yet.';
+  } catch (err) {
+    debugInfo.textContent = 'Could not list runs: ' + err.message;
+  }
+});
+
+function renderParams(defaults, values) {
+  debugParams.innerHTML = '';
+  for (const [key, def] of Object.entries(defaults)) {
+    const [name, help] = PARAM_INFO[key] || [key, ''];
+    const lab = document.createElement('label');
+    lab.title = `${help} (default ${def})`;
+    lab.textContent = name;
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.step = 'any';
+    input.dataset.key = key;
+    input.value = values[key] ?? def;
+    const mark = () => input.classList.toggle('changed', Number(input.value) !== def);
+    input.addEventListener('input', mark);
+    mark();
+    lab.appendChild(input);
+    debugParams.appendChild(lab);
+  }
+}
+
+function currentParams() {
+  const params = {};
+  for (const input of debugParams.querySelectorAll('input')) params[input.dataset.key] = Number(input.value);
+  return params;
+}
+
+const num = (v, d = 2) => (v === null || v === undefined ? '' : Number(v).toFixed(d));
+
+function renderDebugTable(list) {
+  const head = ['#', 'spk', 'slot s', 'TTS s', 'edge trim', 'needed ×', 'speed ×', 'pauses s (n)',
+                'borrow −/+ s', 'stretch k', 'end pad', 'cut', 'gain'];
+  debugTable.innerHTML = '<tr>' + head.map(h => `<th>${h}</th>`).join('') + '</tr>';
+  for (const c of list) {
+    const tr = document.createElement('tr');
+    tr.className = 'row';
+    const d = c.dub;
+    if (!d) {
+      tr.innerHTML = `<td>${c.id}</td><td>${c.speaker}</td><td>${num(c.end - c.start)}</td>` +
+        `<td class="err" colspan="10">${c.dub_error || 'no TTS for this chunk'}</td>`;
+    } else {
+      const hot = v => (v > 1.4 ? ' class="hot"' : '');
+      tr.innerHTML = [
+        `<td>${c.id}</td>`, `<td>${c.speaker}</td>`, `<td>${num(d.slot_seconds)}</td>`,
+        `<td>${num(d.tts_seconds)}</td>`, `<td>${num(d.edge_silence_trimmed)}</td>`,
+        `<td${hot(d.needed_speed)}>${num(d.needed_speed)}</td>`, `<td${hot(d.speed)}>${num(d.speed)}</td>`,
+        `<td>${num(d.pauses_before)} → ${num(d.pauses_after)} (${d.pause_count ?? '?'})</td>`,
+        `<td>${num(d.borrowed_before)} / ${num(d.borrowed_after)}</td>`,
+        `<td>${d.stretch_k === null ? '' : num(d.stretch_k, 3)}</td>`,
+        `<td${d.end_pad > 0.5 ? ' class="hot"' : ''}>${num(d.end_pad)}</td>`,
+        `<td${d.cut > 0 ? ' class="hot"' : ''}>${num(d.cut)}</td>`, `<td>${num(d.gain)}</td>`,
+      ].join('');
+    }
+    // start where the dub starts, so borrowed silence before the slot is heard too
+    tr.addEventListener('click', () => {
+      videoEl.currentTime = Math.max(c.start - (d ? d.borrowed_before : 0) - 0.3, 0);
+      update();
+    });
+    debugTable.appendChild(tr);
+  }
+}
+
+function useDubAudio(url) {
+  dubAudio.src = url;
+  translatedBtn.disabled = false;
+  translatedBtn.title = '';
+}
+
+debugLoad.addEventListener('click', async () => {
+  const jobId = debugJob.value;
+  if (!jobId) return;
+  debugInfo.textContent = 'Loading…';
+  try {
+    const res = await fetch(`/debug/job/${jobId}`);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || res.statusText);
+    debugState = { job_id: jobId, defaults: data.defaults };
+
+    // the run's own video from the server, so a run can be reloaded without picking the file again
+    if (videoUrl) { URL.revokeObjectURL(videoUrl); videoUrl = null; }
+    resetDub();
+    videoEl.src = data.input_url;
+    layoutEl.hidden = false;
+    renderChunks(data.chunks);
+    update();
+
+    const audio = data.debug_audio_url || data.dubbed_audio_url;
+    if (audio) useDubAudio(audio);
+    renderParams(data.defaults, data.last_params || {});
+    renderDebugTable(data.chunks);
+    debugSummary.textContent = data.last_params
+      ? 'Loaded with the params of your last refit. The table shows the pipeline run’s own fit until you refit.'
+      : 'Loaded with default params. The table shows the pipeline run’s own fit.';
+    debugInfo.textContent = `Run ${jobId.slice(0, 8)} loaded.`;
+    debugLinks.textContent = '';
+    debugRefit.disabled = debugReset.disabled = false;
+  } catch (err) {
+    debugInfo.textContent = 'Could not load run: ' + err.message;
+  }
+});
+
+debugReset.addEventListener('click', () => {
+  if (debugState) renderParams(debugState.defaults, {});
+});
+
+debugRefit.addEventListener('click', async () => {
+  if (!debugState) return;
+  debugRefit.disabled = true;
+  debugSummary.textContent = 'Refitting…';
+  try {
+    const res = await fetch(`/debug/refit/${debugState.job_id}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ params: currentParams(), write_video: debugVideo.checked }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || res.statusText);
+
+    const s = data.stats;
+    debugSummary.textContent =
+      `Refit in ${data.seconds}s. Global speed ${s.global_speed}× ` +
+      `(highest per chunk ${s.max_speed_used}×). Fitted ${s.fitted}, failed ${s.failed}, ` +
+      `borrowed silence ${s.borrowed}, padded > 0.05 s ${s.padded}, cut ${s.cut}.`;
+    renderChunks(data.chunks);
+    update();
+    renderDebugTable(data.chunks);
+    useDubAudio(data.dubbed_audio_url);
+    setAudioMode('translated');
+    debugLinks.innerHTML = `<a href="${data.dubbed_audio_url}" download>debug dubbed_audio.wav</a>` +
+      (data.dubbed_video_url ? ` | <a href="${data.dubbed_video_url}" download>debug dubbed.mp4</a>` : '');
+  } catch (err) {
+    debugSummary.textContent = 'Refit failed: ' + err.message;
+  } finally {
+    debugRefit.disabled = false;
+  }
+});
+</script>
+</body>
+</html>
