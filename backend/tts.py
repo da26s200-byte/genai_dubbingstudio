@@ -15,23 +15,6 @@ API_URL = "https://api.bodhan.ai/v1/audio/speech"
 MODEL = "indic-speak"
 TIMEOUT = 120  # seconds per request
 
-# Delivery styles the API accepts; no style = the voice's neutral reading
-STYLES = [
-    "AIR style news",
-    "Customer Care",
-    "TV style news",
-    "advertisements",
-    "anger",
-    "children's stories",
-    "disgust",
-    "educational lecture",
-    "fear",
-    "happy",
-    "news",
-    "sad",
-    "single person narration audiobook",
-    "surprise",
-]
 FALLBACK_LANG = "hi"  # voice pool for target languages without their own voices (English)
 
 # Voices by the language they were recorded in: (female, male). Any voice can read any language.
@@ -61,6 +44,25 @@ VOICES = {
 }
 
 
+# Speaking styles the API accepts in `instructions` (console.bodhan.ai/api-docs); none sent = neutral reading
+STYLES = [
+    "news",
+    "AIR style news",
+    "TV style news",
+    "educational lecture",
+    "single person narration audiobook",
+    "children's stories",
+    "advertisements",
+    "Customer Care",
+    "happy",
+    "sad",
+    "anger",
+    "fear",
+    "surprise",
+    "disgust",
+]
+
+
 class FatalTTSError(RuntimeError):
     """An error every request would hit (bad key, no credit), so the whole job stops."""
 
@@ -69,7 +71,7 @@ ALL_VOICES = [v for f, m in VOICES.values() for v in f + m]
 
 
 def options() -> dict:
-    """Voices per language and styles, for the UI."""
+    """Voices per language, for the UI."""
     return {
         "voices": {lang: {"female": f, "male": m} for lang, (f, m) in VOICES.items()},
         "fallback_lang": FALLBACK_LANG,
@@ -77,28 +79,47 @@ def options() -> dict:
     }
 
 
-def assign_voices(speakers, lang, first=None):
-    """One distinct voice per speaker. `first` (if given) goes to the first speaker; the rest come from
-    the target language's voices (female, male, alternating), then every other voice in table order."""
+def assign_voices(speakers, lang, chosen=None):
+    """A voice per speaker. Speakers in `chosen` ({speaker: voice}) keep that voice; the others get distinct
+    voices not already chosen: the target language's voices first (female, male, alternating), then every
+    other voice in table order."""
+    chosen = {s: v for s, v in (chosen or {}).items() if s in speakers and v}
     female, male = VOICES.get(lang) or VOICES[FALLBACK_LANG]
-    pool = [first] if first else []
-    pool += [v for pair in zip_longest(female, male) for v in pair if v and v not in pool]
+    pool = [v for pair in zip_longest(female, male) for v in pair if v]
     pool += [v for v in ALL_VOICES if v not in pool]
-    return {s: pool[i % len(pool)] for i, s in enumerate(speakers)}
+    free = [v for v in pool if v not in chosen.values()] or pool
+    out, i = {}, 0
+    for s in speakers:
+        if s in chosen:
+            out[s] = chosen[s]
+        else:
+            out[s] = free[i % len(free)]
+            i += 1
+    return out
 
 
-def synthesize_chunks(jdir: Path, chunks: list[dict], lang: str, voice: str = "", style: str = "") -> dict:
-    """Read each chunk's translation aloud into tts/<id>.wav. `voice` is used for speaker 1 (others are
-    auto-assigned); empty `voice` = all auto, empty `style` = neutral. Returns stats."""
+def synthesize_chunks(
+    jdir: Path, chunks: list[dict], lang: str, voices: dict | None = None, progress=None, style: str | None = None
+) -> dict:
+    """Read each chunk's translation aloud into tts/<id>.wav. `voices` maps speaker -> voice (speakers left
+    out are assigned automatically); `style` is one of STYLES, or None for the neutral reading. `progress()`
+    is called once after the reset and then after each chunk with a translation. Returns stats."""
     key = api_key("tts")
     out_dir = jdir / "tts"
     out_dir.mkdir(exist_ok=True)
 
-    voices = assign_voices(sorted({c["speaker"] for c in chunks}), lang, voice or None)
+    voices = assign_voices(sorted({c["speaker"] for c in chunks}), lang, voices)
     instructions = json.dumps({"lang": lang, **({"style": style} if style else {})})
 
     for c in chunks:
+        # a job can be re-voiced; drop the previous synthesis results first
+        for k in ("tts_error", "tts_voice", "tts_duration"):
+            c.pop(k, None)
         c["tts_file"] = None
+    if progress:
+        progress()
+
+    for c in chunks:
         text = c.get("translation")
         if not text:
             continue
@@ -109,18 +130,19 @@ def synthesize_chunks(jdir: Path, chunks: list[dict], lang: str, voice: str = ""
             raise
         except Exception as exc:
             c["tts_error"] = str(exc)
-            continue
-        path = out_dir / f"{c['id']:04d}.wav"
-        path.write_bytes(audio)
-        c["tts_file"] = f"tts/{path.name}"
-        c["tts_voice"] = voice
-        c["tts_duration"] = _duration(path)
+        else:
+            path = out_dir / f"{c['id']:04d}.wav"
+            path.write_bytes(audio)
+            c["tts_file"] = f"tts/{path.name}"
+            c["tts_voice"] = voice
+            c["tts_duration"] = _duration(path)
+        if progress:
+            progress()
 
     (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
     return {
         "failed": sum(1 for c in chunks if c.get("tts_error")),
         "voices": {str(s): v for s, v in voices.items()},
-        "style": style or None,
     }
 
 

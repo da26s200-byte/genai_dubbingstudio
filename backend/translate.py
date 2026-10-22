@@ -61,8 +61,9 @@ class BatchError(RuntimeError):
     """The batch failed in a way a smaller batch may fix (too large, truncated, markers lost)."""
 
 
-def translate_chunks(jdir: Path, chunks: list[dict], source: str, target: str) -> dict:
-    """Fill chunk["translation"] for every chunk with text. Returns request stats."""
+def translate_chunks(jdir: Path, chunks: list[dict], source: str, target: str, progress=None) -> dict:
+    """Fill chunk["translation"] for every chunk with text. Returns request stats.
+    `progress()` is called after each batch, so the caller can publish translations as they arrive."""
     todo = [c for c in chunks if c.get("text")]
     stats = {"requests": 0, "rate_limits": {}, "attempts": 0, "raw_dir": jdir / "translation_raw"}
 
@@ -79,6 +80,8 @@ def translate_chunks(jdir: Path, chunks: list[dict], source: str, target: str) -
             langs["source_language_code"] = source
         for batch in _batches(todo):
             _translate_batch(batch, langs, key, stats)
+            if progress:
+                progress()
 
     for c in chunks:
         c.setdefault("translation", None)

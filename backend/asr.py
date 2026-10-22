@@ -1,5 +1,6 @@
 import json
 import os
+import threading
 import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
@@ -67,20 +68,28 @@ def api_key(service: str) -> str:
     return key
 
 
-def transcribe_chunks(jdir: Path, chunks: list[dict], language: str) -> int:
-    """Fill chunk["text"] for every chunk via the Bodhan API. Returns the number of failed chunks."""
+def transcribe_chunks(jdir: Path, chunks: list[dict], language: str, progress=None) -> int:
+    """Fill chunk["text"] for every chunk via the Bodhan API. Returns the number of failed chunks.
+    `progress()` is called after each chunk, so the caller can publish results as they arrive."""
     key = api_key("asr")
     paths = _cut_chunks(jdir, chunks)
+    lock = threading.Lock()  # chunks are changed and reported one at a time, even with several workers
 
     def work(item):
         chunk, path = item
+        error = None
         try:
-            chunk["text"] = _transcribe_one(path, language, key)
+            text = _transcribe_one(path, language, key)
         except FatalASRError:
             raise
         except Exception as exc:
-            chunk["text"] = None
-            chunk["error"] = str(exc)
+            text, error = None, str(exc)
+        with lock:
+            chunk["text"] = text
+            if error:
+                chunk["error"] = error
+            if progress:
+                progress()
 
     with ThreadPoolExecutor(WORKERS) as pool:
         list(pool.map(work, zip(chunks, paths)))

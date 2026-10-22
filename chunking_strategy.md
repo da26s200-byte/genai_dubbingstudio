@@ -5,7 +5,7 @@ How diarized speaker turns are cut into chunks for ASR. The ASR model can't take
 - Code: [backend/diarization.py](backend/diarization.py) (`build_chunks` and helpers)
 - Pipeline context: [pipeline.md](pipeline.md), stage 5
 
-_Last updated: 2026-10-20 (v3: greedy 18 s chunking)_
+_Last updated: 2026-10-21 (v4: global split into the fewest chunks, runs break at 4 s gaps)_
 
 ---
 
@@ -14,18 +14,20 @@ _Last updated: 2026-10-20 (v3: greedy 18 s chunking)_
 ### Input: cleaned diarization turns
 Produced by `diarize_vocals` before chunking:
 1. **Flatten** pyannote output to one speaker per moment. A partial overlap is cut at its midpoint, and a segment fully inside the previous one is dropped.
-2. **Clean:**
+2. **Drop silent turns:** a segment with fewer than 20 % (`MIN_VOICED`) of its frames above the silence threshold is dropped. These are bleed in the vocals stem that pyannote's level normalisation makes look like speech. Added 2026-10-21.
+3. **Clean:**
    - drop segments shorter than 0.3 s (`MIN_SEG`);
    - drop a segment shorter than 0.5 s (`INTERJECTION`) when both neighbours belong to the same other speaker. It is treated as a pause in that speaker's turn.
-3. **Relabel** speakers as 1..n in order of first appearance.
+4. **Relabel** speakers as 1..n in order of first appearance.
 
 ### Hard limits
 - v1 and v2: `HARD` = 24 s, the cap on the audio sent to ASR, padding included. This leaves a 1 s margin under the 25 s limit. The speech span is capped at `MAX_SPAN = HARD - 2*PAD` = 23.7 s.
 - v3: `MAX_CHUNK` = 18 s of speech span (18.3 s with padding). The hosted Bodhan API itself accepts up to 30 s.
+- v4: `MAX_CHUNK` = 19.7 s of speech span (`MAX_AUDIO` = 20 s with padding).
 - `PAD` = 0.15 s on each side in all versions.
 
 ### Run boundaries
-A speaker change, or a same-speaker gap of 2 s or more (`LONG_PAUSE`), always ends a chunk.
+A speaker change, or a same-speaker gap of at least `LONG_PAUSE`, always ends a chunk: 2 s in v1–v3, 4 s in v4.
 
 ### Padding (applied last)
 - Each chunk gets `cut_start = start - PAD` and `cut_end = end + PAD`.
@@ -36,7 +38,47 @@ A speaker change, or a same-speaker gap of 2 s or more (`LONG_PAUSE`), always en
 
 ---
 
-## Current strategy: greedy cut at the last long pause, 18 s cap (v3)
+## Current strategy: global split into the fewest chunks (v4)
+
+### Idea
+v3 walked forward greedily and cut at the last pause of 1 s or more in the window, or else at the longest shorter pause, wherever it was. When the only good pause was early in the window, the chunk came out short, and nothing checked whether that cost an extra chunk later. Together with the 2 s run break, a 61 s single-speaker clip came out as 1.7, 5.1, 5.4, 5.3, 14.5 and 11.9 s (6 requests).
+
+v4 picks all cuts of a run at once: the **fewest chunks** that fit `MAX_CHUNK`, and among those, the split whose cuts have the **most pause time**. It also breaks runs only at same-speaker gaps of 4 s or more, so speech separated by 2–4 s can share a chunk.
+
+### Constants
+| Constant | Value | Meaning |
+|---|---|---|
+| `LONG_PAUSE` | 4.0 s | A same-speaker gap between pyannote turns at least this long ends a run. Shorter gaps can end up inside a chunk, and the silence is billed |
+| `MAX_CHUNK` | 19.7 s | `MAX_AUDIO − 2 × PAD`. Runs longer than this are split. No chunk's speech span exceeds it |
+| `MIN_PAUSE` | 0.5 s | Silent stretches at least this long are recorded as pauses, and are cut options |
+| `SILENCE_DB` | -30 dB | Frames this far below the **whole file's** 95th-percentile level are silent |
+| `SUSTAIN` | 0.2 s | Averaging window for the no-pause fallback |
+| `FALLBACK_WINDOW` | 6 s | The no-pause fallback searches the last this-many seconds before the `MAX_CHUNK` limit |
+
+`CUT_PAUSE` and `MIN_HEAD` from v3 are gone.
+
+### Algorithm
+1. **Pauses (`find_pauses`):** the same as v3.
+2. **Runs:** as before, with `LONG_PAUSE` = 4 s.
+3. **Fit check:** a run of `MAX_CHUNK` or less is one chunk.
+4. **Cut options (`_cut_options`):** every pause lying inside the run, weighted by its length (chunk ends at the pause start, the next starts at its end). Wherever speech goes on for more than `MAX_CHUNK` with no pause, quiet-point cuts (lowest `SUSTAIN`-averaged energy in the last `FALLBACK_WINDOW` before the limit, weight 0) are added, so a valid split always exists.
+5. **Shortest path (`_split`):** nodes are the run start, the cut options and the run end. An edge is a chunk from one node's start to a later node's end, allowed if it's at most `MAX_CHUNK` long. The path minimises `(number of chunks, −total weight of the cuts)`. O(n × the options within one `MAX_CHUNK` window).
+
+### Example
+The run from the 61 s clip above, 13.75–61.09 s (47.3 s, one speaker). Its pauses: 1.48 s at 15.7, 1.96 s at 19.3, 0.52 s at 25.3, 1.18 s at 26.7, 0.66 s at 33.2, 0.52 s at 44.2, 0.78 s at 48.4.
+
+- 47.3 s needs at least 3 chunks. The 3-chunk splits are: cuts at 26.7 + 44.2 (1.70 s of pause), 33.2 + 48.4 (1.44 s) and 25.3 + 44.2 (1.04 s).
+- The first wins: chunks of 12.9, 16.3 and 16.4 s. Together with the isolated 1.7 s turn at the start, the clip is 4 requests instead of 6.
+
+### Known limitations / open points
+- **One threshold for the whole file:** as in v3.
+- **Weight is pause length only:** a split doesn't prefer balanced chunk lengths beyond what the fewest-chunks rule gives.
+- **Billed silence:** gaps under 4 s can be sent inside a chunk.
+- **Short runs** still become their own chunks.
+
+---
+
+## Previous strategy: greedy cut at the last long pause, 18 s cap (v3, replaced)
 
 ### Idea
 The hosted ASR API is rate-limited and each chunk is one request, so chunks should be as long as possible. Leave a speaker's run alone unless it's over 18 s. If it is longer, walk forward greedily: end each chunk at the **last** pause of 1 s or more within 18 s of the chunk start.

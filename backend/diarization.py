@@ -13,13 +13,13 @@ FRAME_S = 0.02
 # Cleanup / chunking thresholds (seconds)
 MIN_SEG = 0.3  # drop diarization segments shorter than this
 INTERJECTION = 0.5  # shorter segment sandwiched by one other speaker counts as a pause
-LONG_PAUSE = 2.0  # same-speaker gap at least this long always ends a run
-MAX_CHUNK = 18.0  # runs longer than this are split; no chunk's speech span exceeds it
-CUT_PAUSE = 1.0  # a long run is cut at the last pause at least this long within MAX_CHUNK
-MIN_PAUSE = 0.5  # silent stretches at least this long are recorded as pauses
-MIN_HEAD = 1.0  # a chunk never ends less than this far after its start
-SILENCE_DB = -30.0  # frames this far below the file's 95th-percentile level are silence
+LONG_PAUSE = 4.0  # same-speaker gap at least this long always ends a run (shorter gaps are billed as audio)
 PAD = 0.15  # padding added around each chunk for the ASR cut
+MAX_AUDIO = 20.0  # longest audio sent in one ASR request, padding included
+MAX_CHUNK = MAX_AUDIO - 2 * PAD  # runs longer than this are split; no chunk's speech span exceeds it
+MIN_PAUSE = 0.5  # silent stretches at least this long are recorded as pauses
+MIN_VOICED = 0.2  # a turn with fewer of its frames above the silence threshold is dropped (stem bleed)
+SILENCE_DB = -30.0  # frames this far below the file's 95th-percentile level are silence
 SUSTAIN = 0.2  # window for the lowest-sustained-energy fallback
 FALLBACK_WINDOW = 6.0  # no usable pause: cut at the quietest point in the last this-many seconds
 
@@ -63,10 +63,14 @@ def diarize_vocals(jdir: Path, vocals_path: Path, ffmpeg_bin: str):
     annotation = getattr(out, "speaker_diarization", out)
     raw = [(label, seg.start, seg.end) for seg, _, label in annotation.itertracks(yield_label=True)]
 
-    turns = _relabel(_clean(_flatten(raw)))
+    # pyannote normalises each window's level, so faint music bleed in the vocals stem can pass as speech
+    flat = _flatten(raw)
+    voiced = _drop_silent(flat, _load_envelope(wav16)[0])
+    turns = _relabel(_clean(voiced))
 
     payload = {
         "num_speakers": len({t[0] for t in turns}),
+        "dropped_silent": len(flat) - len(voiced),
         "turns": [{"speaker": s, "start": round(a, 3), "end": round(b, 3)} for s, a, b in turns],
     }
     (jdir / "diarization.json").write_text(json.dumps(payload, indent=2))
@@ -104,6 +108,17 @@ def _flatten(raw):
             start = mid
         out.append((label, start, end))
     return out
+
+
+def _drop_silent(segs, env):
+    """Drops segments where under MIN_VOICED of the frames are above the silence threshold."""
+    loud = env >= _silence_threshold(env)
+    keep = []
+    for label, start, end in segs:
+        frames = loud[int(start / FRAME_S) : max(int(end / FRAME_S), int(start / FRAME_S) + 1)]
+        if len(frames) and frames.mean() >= MIN_VOICED:
+            keep.append((label, start, end))
+    return keep
 
 
 def _clean(segs):
@@ -151,12 +166,16 @@ def _quiet_runs(mask):
     return zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1))
 
 
+def _silence_threshold(env):
+    """Envelope level below which a frame is silent: SILENCE_DB under the file's 95th percentile."""
+    return np.percentile(env, 95) * 10 ** (SILENCE_DB / 20)
+
+
 def find_pauses(env):
     """Every silent stretch of at least MIN_PAUSE in the whole file, as time-sorted [(start, end)]."""
-    threshold = np.percentile(env, 95) * 10 ** (SILENCE_DB / 20)
     return [
         (a * FRAME_S, b * FRAME_S)
-        for a, b in _quiet_runs(env < threshold)
+        for a, b in _quiet_runs(env < _silence_threshold(env))
         if (b - a) * FRAME_S >= MIN_PAUSE
     ]
 
@@ -173,31 +192,49 @@ def _quiet_point(env, lo, hi):
     return min(max(t, lo), hi)
 
 
-def _cut_point(start, end, env, pauses):
-    """Where the chunk starting at `start` ends. Returns (a, b): this chunk ends at a, the next starts at b."""
-    limit = start + MAX_CHUNK
-    cands = [(s, e) for s, e in pauses if start + MIN_HEAD <= s <= limit and e < end]
-
-    long_pauses = [p for p in cands if p[1] - p[0] >= CUT_PAUSE]
-    if long_pauses:
-        return long_pauses[-1]  # the last one, so the chunk is as long as possible
-
-    if cands:  # no pause over CUT_PAUSE: the longest shorter one, latest on ties
-        return max(cands, key=lambda p: (p[1] - p[0], p[0]))
-
-    t = _quiet_point(env, limit - FALLBACK_WINDOW, limit)
-    return t, t
+def _cut_options(start, end, env, pauses):
+    """Where a run may be cut, as time-sorted (a, b, weight): a chunk ends at a, the next starts at b.
+    Every pause inside the run, weighted by its length, plus a quiet-point cut (weight 0) wherever
+    speech goes on for longer than MAX_CHUNK without one, so a split always exists."""
+    out = []
+    pos = start
+    for cut in [(s, e, e - s) for s, e in pauses if start < s and e < end] + [(end, end, None)]:
+        while cut[0] - pos > MAX_CHUNK:
+            t = _quiet_point(env, pos + MAX_CHUNK - FALLBACK_WINDOW, pos + MAX_CHUNK)
+            out.append((t, t, 0.0))
+            pos = t
+        if cut[2] is not None:
+            out.append(cut)
+        pos = cut[1]
+    return out
 
 
 def _split(start, end, env, pauses):
-    """Greedily cut a run into chunks of at most MAX_CHUNK, each ending at a pause where possible."""
+    """Cut a run into the fewest chunks of at most MAX_CHUNK; among those, the split whose cuts have the
+    most pause time (so cuts land on the longest pauses). Shortest path over the cut options."""
+    if end - start <= MAX_CHUNK:
+        return [(start, end)]
+    # nodes[0] is the run start; a chunk starts at nodes[i][1] and may end at nodes[j][0] for a later j
+    nodes = [(start, start, 0.0)] + _cut_options(start, end, env, pauses) + [(end, end, 0.0)]
+    best = [None] * len(nodes)  # (chunks, -pause seconds, previous node)
+    best[0] = (0, 0.0, None)
+    for j in range(1, len(nodes)):
+        for i in range(j - 1, -1, -1):
+            if nodes[j][0] - nodes[i][1] > MAX_CHUNK:
+                break  # earlier nodes start even further back
+            if best[i] is None or nodes[j][0] <= nodes[i][1]:
+                continue
+            cand = (best[i][0] + 1, best[i][1] - nodes[j][2], i)
+            if best[j] is None or cand[:2] < best[j][:2]:
+                best[j] = cand
+
     out = []
-    while end - start > MAX_CHUNK:
-        a, b = _cut_point(start, end, env, pauses)
-        out.append((start, a))
-        start = b
-    out.append((start, end))
-    return out
+    j = len(nodes) - 1
+    while j:
+        i = best[j][2]
+        out.append((nodes[i][1], nodes[j][0]))
+        j = i
+    return out[::-1]
 
 
 def build_chunks(turns, env, pauses, duration):
