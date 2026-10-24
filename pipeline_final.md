@@ -4,12 +4,12 @@ Living description of the **studio flow**: the `/v2` API ([backend/studio.py](ba
 
 The older full pipeline (translation, TTS, dubbing, debug refit) still runs unchanged. Its UI is at `/legacy.html`, and it's documented in [pipeline.md](pipeline.md). This flow reuses that pipeline's components, so stage details (separation, diarization rules, chunking thresholds, ASR retries) are described there.
 
-_Last updated: 2026-10-21 (first version: upload → diarize, then ASR on request with live segments; past runs; deleting runs; batched translation after ASR; dub step: TTS with picked voices, speed-up only; fitting strategies vanilla / merged / banded and Refit; TTS speaking style. 2026-10-22: lip-sync step; merging only within a speaker; banded floor 0.2, gaps restored before pauses are stretched, `banded_fine`; per-segment `duration` includes stretched pauses; speed capped at 1.65×)_
+_Last updated: 2026-10-21 (first version: upload → diarize, then ASR on request with live segments; past runs; deleting runs; batched translation after ASR; dub step: TTS with picked voices, speed-up only; fitting strategies vanilla / merged / banded and Refit; TTS speaking style. 2026-10-22: lip-sync step; merging only within a speaker; banded floor 0.2, gaps restored before pauses are stretched, `banded_fine`; per-segment `duration` includes stretched pauses; speed capped at 1.58×; retries keep finished segments and only resend failed or missing ones, `Retry-After` honoured up to 300 s. 2026-10-23: translation check by Gemma 4 31B on OpenRouter after translation (`review.py`), with per-segment revert; TTS reuse also requires the same text (`tts_text`); speed cap lowered to 1.58×; the header download and the player switch to `lipsynced.mp4` once lip-synced; 2026-10-24: YouTube links downloaded first (≤ 720p, ≤ 60 min) and previewed before the run is created, translation batches of ≤ 700 chars; 2026-10-25: redo transcription / translation with outdated markers; the translation check is its own stage with an editable system prompt)_
 
 ## Overview
 
 ```
-upload (+ spoken language, optional portion)
+upload, or a YouTube link downloaded first (≤ 720p, ≤ 60 min)  (+ spoken language, optional portion)
    │  background
    ▼
 (trim) ─► audio.wav ─► Demucs (vocals / bg_noise) ─► pyannote diarization ─► chunking
@@ -22,9 +22,12 @@ ASR, one segment at a time ─► each transcript published the moment it return
 stage "transcribed": run.json updated
    │  automatically, if a target was picked
    ▼
-translation in batches (≤ 30 segments / 4000 chars) ─► each batch published as it returns
+translation in batches (≤ 30 segments / 700 chars) ─► each batch published as it returns
    ▼
 stage "translated": run.json updated
+   │  optional, user presses Check translation (own stage; the system prompt can be edited first)
+   ▼
+translation check (LLM, ≤ 25 segments per request + 2 context each side) ─► edits applied, each window published
    │  user picks a voice per speaker and presses Dub
    ▼
 TTS, one segment at a time ─► each clip (and the speed-up it needs) published as it returns
@@ -46,18 +49,30 @@ stage "dubbed": dubbed_audio.wav, dubbed.mp4 (dub as the default track, original
 | Diarization + cleanup (`diarize_vocals`), pauses and chunking (`make_chunks`) | [backend/diarization.py](backend/diarization.py) |
 | ASR (`transcribe_chunks`, with its per-chunk `progress` callback), the language list, keys | [backend/asr.py](backend/asr.py) |
 | Batched translation (`translate_chunks`, with its per-batch `progress` callback), the target language list | [backend/translate.py](backend/translate.py), unchanged |
-| TTS (`synthesize_chunks`, per-segment `progress`), voices (`VOICES`, `assign_voices`, `/tts-options`) | [backend/tts.py](backend/tts.py), unchanged |
+| Translation check (`review_chunks`, per-window `progress`; `set_translation`) | [backend/review.py](backend/review.py), studio flow only |
+| TTS (`synthesize_chunks`, per-segment `progress`), voices (`VOICES`, `assign_voices`, `/tts-options`) | [backend/tts.py](backend/tts.py) |
 | Speed-up-only dub (`build_speed_dub`, fitting strategies `STRATEGIES`), mix and two-track mux (`_mix_and_mux`, shared with the legacy `build_dub`) | [backend/dubbing.py](backend/dubbing.py) |
 | Downloads (`/download/{id}/input`, `vocals`, `chunks`, …) | the existing endpoints in main.py; run ids are job ids |
 
 ## Steps
 
+### 0. YouTube download (optional; `backend/youtube.py`, endpoints in `studio.py`)
+A link is downloaded **first**, so the UI can play it and the user can pick the portion on the real player. Creating the run then takes the finished download.
+- **`POST /v2/youtube`** (JSON `{url, height}`, `height` 144–720, default 720; 400 above 720 or for a bad link): returns a fetch record at once and downloads in a background thread.
+  - **Link check:** only `youtube.com` / `m.youtube.com` / `music.youtube.com` / `youtu.be` links, with a `watch?v=`, `shorts/`, `embed/` or `v/` path. Only the 11-character video id is kept; the URL given to yt-dlp is rebuilt as `https://www.youtube.com/watch?v=<id>` (playlists are ignored), so the server never fetches an address the user typed.
+  - **Checks before downloading** (error status otherwise): not a live stream, has a length, **at most 60 min** (`MAX_SECONDS`).
+  - **Format:** `bv*[height<=H]+ba/b[height<=H]`, merged to mp4 with the app's ffmpeg (`FFMPEG_BIN`). `yt-dlp` is imported only when a fetch starts, so the server runs without it; a fetch then fails with "yt-dlp isn't installed".
+- **`GET /v2/youtube/{fetch_id}`** (poll): `status` `checking` → `downloading` → `ready` or `error`, plus `title`, `duration`, `percent` (video and audio counted together), `error`, `url`, `height` (the requested cap). 404 once consumed or discarded. The state is saved, so a finished download is still there after a server restart; one that was still downloading then comes back as `error` ("interrupted by a server restart").
+- **`GET /v2/youtube/{fetch_id}/video`**: the file once `ready` (range requests work, so seeking does).
+- **`DELETE /v2/youtube/{fetch_id}`**: discards it; one still downloading is stopped by its progress hook.
+- **On disk:** `storage/_youtube/<fetch_id>/video.mp4` and `fetch.json` (the record, written on every status change but not on progress ticks). A failed fetch keeps only `fetch.json`. Downloads nobody used are deleted after 24 h, whenever a new fetch starts.
+
 ### 1. Upload and diarize (`POST /v2/runs`)
 - **Form fields:**
-  - `file` (the video);
+  - `file` (the video), **or** `fetch_id` of a `ready` YouTube download, exactly one of them. The download's file is moved into the run (saved as `input.mp4` / `original.mp4`), the run's name is the video's title, and `run.json` gets `source_url`;
   - `language`, the spoken language, required, a code from `/languages` → `asr`;
   - `range_start` / `range_end` (seconds), optional: the portion to process. A missing end means to the end of the video.
-- **Errors:** 400 for an unknown language or an end that isn't after the start. 500 if the ASR key is missing (checked now rather than after diarization).
+- **Errors:** 400 for an unknown language, an end that isn't after the start, neither or both of `file` and `fetch_id`, or a `fetch_id` that isn't ready. 500 if the ASR key is missing (checked now rather than after diarization).
 - **Saving:** creates `storage/<run_id>/`. The upload is saved as `input<ext>`, or as `original<ext>` when a portion is given.
 - **Returns at once** with status `uploaded`. In the background (`_diarize_step`), with the status at each stage:
 
@@ -73,11 +88,14 @@ stage "dubbed": dubbed_audio.wav, dubbed.mp4 (dub as the default track, original
 ### 2. Transcribe, then translate (`POST /v2/runs/{id}/transcribe`)
 - **Body:** `{"target_language": "hi"}`, or `null` / no body for transcription only. The code must be one of the 23 translation languages (`translate.LANGUAGES`).
 - **Errors:** 404 for an unknown run, 400 for an unknown target, 500 if the translation key is missing (checked up front, unless the target equals the spoken language), 409 while a step is running.
-- A run that's already transcribed (or translated) is returned as it is, with no requests.
+- A run that's already transcribed (or translated) is returned as it is, with no requests, unless the body has **`"redo": true`**, which transcribes again:
+  - Optional **`"language"`** (an ASR code) transcribes in another spoken language; it replaces the run's `language`. A `target_language` is optional too; without one the step ends after ASR and the run keeps the target it had.
+  - Every segment gets `text: null` and loses its `error`, then goes through `_asr_step` as above. The run's stage doesn't go back: it stays at the furthest stage it reached (`_advance`), and the translation, dub and lip-sync are **kept but marked outdated** (see "Redoing a stage" below).
+  - Errors as above, plus 403 for an earlier (legacy) job and 500 if the ASR key is missing.
 - The record's `target_language` / `target_language_name` are set at once, so the UI can say that translation follows.
 - Otherwise the status becomes `transcribing` and `_asr_step` runs in the background:
-  1. Every segment's `text` is reset to `null` (a retry after a failed attempt starts clean).
-  2. `asr.transcribe_chunks(..., progress=report)` cuts `chunks/<id>.wav` and sends one request at a time (see pipeline.md, stage 6, for retries and fatal errors).
+  1. Segments with an `error` from an earlier attempt get `text: null` and lose the error. Transcripts that already arrived are kept, because `chunks.json` is saved even when a fatal error stops ASR. So a retry only sends the failed and missing segments. `asr_done` starts at the number of segments kept.
+  2. `asr.transcribe_chunks(..., progress=report)` cuts `chunks/<id>.wav` for those segments and sends one request at a time (see pipeline.md, stage 6, for retries and fatal errors).
   3. **After every segment,** `report()` replaces the record's `segments` and `asr_done`. The next poll shows that text.
   4. At the end, `chunks.json` holds the transcripts. `run.json` gets `stage: "transcribed"`, `asr_failed`, the ASR timing and the `target_language`. Without a target, the status becomes `transcribed` and the step ends.
   5. **With a target,** the status becomes `translating` and `_translate_step` runs in the same thread (below).
@@ -86,40 +104,69 @@ stage "dubbed": dubbed_audio.wav, dubbed.mp4 (dub as the default track, original
   - A fatal error (bad key, no credit) sets status `error` with `failed_at: "transcribing"`. The stage stays `diarized`, so the UI offers "Retry transcription".
 
 ### 3. Translation (`_translate_step`; also `POST /v2/runs/{id}/translate`)
+- **Redo:** a body with **`"redo": true`** (allowed from `transcribed` on) clears every translation, check result and `translation_original` and translates and checks again, to the given or the saved target. The stage stays where it was; the dub and lip-sync are kept, marked outdated.
 The same batching as the legacy pipeline: `translate.translate_chunks` (see pipeline.md, stage 7, for the request format, markers, bisecting and retries).
-1. Every segment's `translation` / `translation_error` is cleared (a retry starts clean). The record gets `translate_done: 0` and `translate_total` = segments with non-empty text. Segments whose ASR failed or came back empty are skipped.
-2. Consecutive segments are packed into batches of at most 30 segments and 4000 characters, one request at a time. **After every batch,** `report()` replaces the record's `segments` and `translate_done`, so the next poll shows that batch's translations.
+1. Every segment's `translation_error` is cleared. Its `translation` is cleared only if the target differs from the run's saved `target_language`. Otherwise translations that already arrived are kept, since `chunks.json` is saved even when a fatal error stops translation, so a retry only sends the failed and missing segments. `run.json` is saved with the new `target_language` before any request. The record gets `translate_done` = segments kept and `translate_total` = segments with non-empty text. Segments whose ASR failed or came back empty are skipped.
+2. Consecutive segments are packed into batches of at most 30 segments and 700 characters, one request at a time. **After every batch,** `report()` replaces the record's `segments` and `translate_done`, so the next poll shows that batch's translations.
 3. If the target equals the spoken language, the text is copied with no requests.
-4. At the end, `chunks.json` holds `translation` per segment. `run.json` gets `stage: "translated"`, `translation_failed`, `translation_requests` and the translation timing, and the status becomes `translated`.
+4. `chunks.json` holds `translation` per segment. `run.json` gets `translation_failed`, `translation_requests` and the translation timing.
+5. The translation check does **not** run here; it is a stage of its own (3b), started by the user.
+6. At the end, `run.json` gets `stage: "translated"`, and the status becomes `translated`.
 - **Failures:**
   - A segment whose batch fails, even after splitting, gets `translation_error` (shown as "Translation failed").
   - A fatal error (bad key, unsupported language) sets status `error` with `failed_at: "translating"`. The transcripts are already saved and the stage stays `transcribed`, so the UI offers "Retry translation".
+- A new target clears every segment's `review`, `review_error` and `translation_original` along with its translation.
 - **`POST /v2/runs/{id}/translate`** runs this step alone on a `transcribed` run: to retry, or to translate a run transcribed without a target. Body `{"target_language": code}`; it defaults to the run's saved target. Errors: 404 unknown run, 403 earlier (legacy) job, 409 if not yet transcribed or a step is running, 400 / 500 as above. A translated run is returned as it is.
+
+### 3b. Translation check (`_review_step`; `POST /v2/runs/{id}/review`)
+A stage of its own, run only when the user asks. An LLM reads each segment's source and translation and rewrites the ones that have problems. Edits are applied at once; the translation from before the check is kept, so each edit can be undone. [backend/review.py](backend/review.py).
+- **Model:** Gemma 4 31B (`MODEL` = `google/gemma-4-31b-it`) on OpenRouter (`https://openrouter.ai/api/v1/chat/completions`), temperature 0.2, `max_tokens` 8000, `response_format` json_schema (parsed from the text as well, for providers that ignore it).
+- **Key:** env `OPENROUTER_API_KEY`, else an `openrouter:<key>` line in `bodhan.txt`. Without one the request fails with 500 (the run stays translated).
+- **Not offered** when the target equals the spoken language (the "translation" is the transcript copied).
+- **What it checks**, as issue tags per segment: `too_long`, `punctuation`, `broken_meaning` (a sentence cut across segments; it may move words between neighbouring segments of the **same speaker**, never across speakers), `mistranslation`, `too_literal` (word for word, so the intended meaning, idiom or tone is lost), `untranslated`. It keeps the existing script, register and code-mixing.
+- **Length budget:** `max_chars = slot × 1.4 (TARGET_SPEED) × 14 chars/s (DEFAULT_CHARS_PER_SEC, per-language overrides in CHARS_PER_SEC)`, i.e. the longest translation that fits its slot at 1.4×, below the dub's 1.58× cap. The rate is an estimate; it can be tuned per language from dubbed runs (`tts_duration` vs translation length).
+- **Windows:** the segments to check (those with a translation and no `review` yet, or a failed one) go **25 at a time** (`WINDOW`), one request after another. Each request also carries the **2 neighbouring segments on each side** (`CONTEXT`) as read-only context, so a sentence cut at a window edge is seen. Each segment is sent as `{id, speaker, slot_s, source, translation, chars, max_chars, editable}`.
+- **Reply:** `{"edits": [{id, issues, translation, reason}]}`, only the segments it changes. Edits are dropped (and logged in `review_raw/dropped.json`) when the id isn't editable in that window, a segment is edited twice, no known issue is given, or the text is empty. A `too_long` rewrite that is longer than the original isn't applied; the segment keeps its translation, flagged, with a note.
+- **Per segment:** `review = {issues, reason, model, changed, reviewed}` (`reviewed` = the edited text when `changed`; `issues` empty when it was fine), `translation_original` (the translation from before the check, set on the first edit), or `review_error`. **After every window,** `report()` replaces the record's `segments` and `review_done`.
+- **Failures:** a reply that is cut off or isn't the JSON asked for splits the window in half and retries each half; a single segment that still fails gets `review_error`. Retries and `Retry-After` as for translation. A 401 / 402 / 403 stops the check: the remaining segments get `review_error`. A failed check never fails the step: `run.json` gets **`review`** = `{model, requests, flagged, changed, failed, error}` and the `review` timing, and the run is `translated` with its translations as they are.
+- **System prompt:** `review.PROMPT` is the default. A run can have its own, saved in `run.json` as `review_prompt` (the record has the one in use as `review_prompt` and `review_prompt_custom`).
+  - **`GET /v2/review-prompt`** returns the default (`{prompt, max_chars}`).
+  - **`PUT /v2/runs/{id}/review-prompt`**, body `{"prompt": text}`: saves it for the run. An empty prompt, or the default text, goes back to the default. At most 20000 characters (400 otherwise); 403 earlier job, 409 while a step runs. It runs nothing.
+  - `{source}` and `{target}` in it are replaced by the language names (plain text replacement, so other braces, such as a JSON example, are fine). Only the system prompt is editable: the segments (user message) and the JSON schema (`response_format`) are fixed. `info["review"]["custom_prompt"]` notes whether a check used a custom one.
+- **`POST /v2/runs/{id}/review`** runs the check on a `translated` or `dubbed` run with the run's prompt, for the segments that failed or were never checked. Body `{"redo": true}` first undoes every edit (`review.reset_chunks`: puts back `translation_original`, clears `review` / `review_error`) and checks all segments again. Errors: 404 unknown run, 403 earlier job, 409 if not translated, if the translation is the transcript copied, or a step is running, 500 without an OpenRouter key. Status `reviewing`, then back to the run's stage. If the check changed any translation, the run's `stale` gets `dub` and `lipsync` (a dub made earlier is kept, outdated).
+- **`POST /v2/runs/{id}/segments/{seg_id}/translation`**, body `{"use": "original" | "reviewed"}`: for a segment the check edited, puts back the translation from before the check, or the check's edit again. Changes `chunks.json` at once and returns the record. Errors: 400 bad `use`, 403 earlier job, 404 unknown run or segment, 409 while a step runs or if the check didn't edit the segment. A dubbed run keeps its dub; the next Dub redoes that segment's speech, since its text changed (`tts_text`).
+
+### Redoing a stage
+Transcription, translation, the dub and the lip-sync can each be run again from the UI (**Redo a stage** in the action area, and **Dub again** / **Lip-sync again**). Diarization can't be redone; start a new run from the same video.
+- **Results after the redone stage are kept, not cleared.** `run.json` gets `stale`: a list of the stages whose input changed since they were made, from `translation`, `dub` and `lipsync` (only those that exist). The record has it as `stale`, and the UI shows an **outdated** pill on those rows.
+- **What marks what:** redoing transcription marks `translation`, `dub`, `lipsync`; redoing translation marks `dub`, `lipsync`.
+- **What clears it:** finishing the translation clears `translation`; a dub (or refit) clears `dub` and `lipsync` (the old lip-sync file is deleted then); a lip-sync clears `lipsync`.
+- **Stage:** it never goes back. A dubbed run being re-transcribed stays `dubbed`; the status shows the running step.
 
 ### 4. Dub (`POST /v2/runs/{id}/dub`)
 - **Body:** `{"voices": {"1": "Kavya", "2": "Amit"}, "strategy": "merged", "style": "news"}`. `style` is one of the API's 14 speaking styles (`tts.STYLES`, also in `/tts-options` as `styles`): `news`, `AIR style news`, `TV style news`, `educational lecture`, `single person narration audiobook`, `children's stories`, `advertisements`, `Customer Care`, `happy`, `sad`, `anger`, `fear`, `surprise`, `disgust`. Null or missing = the neutral reading (no style sent). One style for the whole dub. Speakers left out get a voice automatically (`tts.assign_voices`: the target language's voices first, all distinct). The strategy defaults to the run's last one, else `vanilla`.
 - **Errors:** 404 unknown run, 403 earlier (legacy) job, 409 if not `translated` / `dubbed` or a step is running, 400 for an unknown voice, speaker, strategy or style, 500 if the TTS key is missing.
-- **A dubbed run can be dubbed again** (e.g. other voices): TTS and the dub are redone. The stage stays `dubbed` meanwhile.
+- **A dubbed run can be dubbed again** (e.g. other voices): TTS is redone only for segments whose voice, style or text changed, or whose clip failed or is missing; then the dub is redone. With the same voices and style, no TTS requests are sent and only the fit is redone. The stage stays `dubbed` meanwhile.
 - **In the background (`_dub_step`):**
-  1. **Status `synthesizing`:** `tts.synthesize_chunks` clears earlier TTS results, then reads each segment's translation aloud, one request at a time, into `tts/<id>.wav`. `instructions` is `{"lang": <target>}`, plus `"style"` when one was picked. **After every segment,** `report()` replaces `segments` and `tts_done` / `tts_total`. Each segment then has `tts`, `tts_voice` and `tts_duration`, so the UI shows the speed-up it will need right away.
+  1. **Status `synthesizing`:** `tts.synthesize_chunks(..., reuse=True)` keeps earlier clips that still exist and were made from the same text with the same voice and style (`tts_text`, `tts_style` per segment; a clip from before `tts_text` was stored counts as made from the current text, and changing a translation records the old text first, `review.set_translation`) and clears the other TTS results. It then reads each remaining segment's translation aloud, one request at a time, into `tts/<id>.wav`. `instructions` is `{"lang": <target>}`, plus `"style"` when one was picked. **After every segment,** `report()` replaces `segments` and `tts_done` / `tts_total`. Each segment then has `tts`, `tts_voice` and `tts_duration`, so the UI shows the speed-up it will need right away.
   2. **Status `dubbing`:** `_fit_step` → `dubbing.build_speed_dub(..., strategy)` (no API requests):
      - **Per clip:** `slot = end − start`, `tts_duration` = the **whole clip as returned** (no edge-silence trimming). **Loudness** is matched to the original speaker in the slot (95th-percentile frame RMS of `vocals_16k.wav` vs the clip, gain clamped to 0.25–4). **Vanilla speed** = `max(1, tts_duration / slot)`, no cap.
-     - **Fitting units** come from the strategy (below). Each unit's audio is its clips with the **original gaps between them as silence**; it is sped up with ffmpeg `atempo` by `max(1, unit length / unit span)`, where the span runs from its first segment's start to its last one's end, **capped at 1.65×** (`MAX_SPEED`, every strategy). A unit that needs more runs past its span (into the next unit, which still starts at its own time). Never slowed down, never cut, no pause compression or borrowing (only `banded` / `banded_fine` change pauses, by stretching them).
+     - **Fitting units** come from the strategy (below). Each unit's audio is its clips with the **original gaps between them as silence**; it is sped up with ffmpeg `atempo` by `max(1, unit length / unit span)`, where the span runs from its first segment's start to its last one's end, **capped at 1.58×** (`MAX_SPEED`, every strategy). A unit that needs more runs past its span (into the next unit, which still starts at its own time). Never slowed down, never cut, no pause compression or borrowing (only `banded` / `banded_fine` change pauses, by stretching them).
      - Each unit is written to `dub/<first id>.wav` and added to the track at its first segment's `start`.
      - `chunk["dub"] = {slot, tts_duration, vanilla_speed, speed, duration, gain, unit, unit_size}` (`speed` is the unit's, applied after the cap; `vanilla_speed` and `needed_speed` are uncapped; `unit` its first segment's id), or `dub_error`. `duration` is the segment's length in the dub, including the silence added inside its own pauses. `banded` / `banded_fine` add `needed_speed` (the unit's speed before the floor), `stretched` (all seconds added to the unit: restored gaps plus stretched pauses), `restored` (the gaps' part of it) and `end_gap` (seconds still short of the span).
    - **Strategies** (`dubbing.STRATEGIES`, listed by `GET /v2/dub-strategies` as `[{key, description}]`):
 
      | Strategy | Units |
      |---|---|
-     | `vanilla` | every segment on its own, so `speed` = its vanilla speed (at most 1.65×) |
+     | `vanilla` | every segment on its own, so `speed` = its vanilla speed (at most 1.58×) |
      | `merged` | after vanilla, **chains of neighbours less than 0.8 s apart** (`MERGE_GAP`, end of one to start of the next) **of the same speaker** become one block **if any of them has a vanilla speed above 1.0×**. Chains where everything fits stay as single segments, exactly as in vanilla. A segment without a clip, or a speaker change, breaks a chain |
-     | `banded` | the `merged` units, then a **speed floor**: every unit gets `max(its needed speed, fastest unit's needed speed − 0.2)` (`BAND`; the fastest counted as at most 1.65×, so the floor is at most 1.45×), then the 1.65× cap, so the pace stays even across the video. A unit that ends before its span (sped up beyond what it needs, or its speech is shorter than the span) is filled in two steps. **1.** The gaps between its segments, shrunk by the speed-up, get back their **original length** (silence added in each gap's middle; scaled down evenly if that would overshoot the span). **2.** Its **pauses of ≥ 0.5 s** (`STRETCH_PAUSE`) in that audio are stretched: a pause of length `x` grows by `k·x²`, with one `k` per unit solved (bisection) so the unit fills its span, each pause capped at **1.5 s** (`STRETCH_MAX`). If the capped pauses can't fill it, the rest stays as silence at the end. Pauses are 10 ms frames below the clip's 95th-percentile level − 35 dB (`PAUSE_DB`), not counting edge silence; the restored gaps inside a merged block count as pauses too. Silence is inserted in the middle of each pause |
+     | `banded` | the `merged` units, then a **speed floor**: every unit gets `max(its needed speed, fastest unit's needed speed − 0.2)` (`BAND`; the fastest counted as at most 1.58×, so the floor is at most 1.38×), then the 1.58× cap, so the pace stays even across the video. A unit that ends before its span (sped up beyond what it needs, or its speech is shorter than the span) is filled in two steps. **1.** The gaps between its segments, shrunk by the speed-up, get back their **original length** (silence added in each gap's middle; scaled down evenly if that would overshoot the span). **2.** Its **pauses of ≥ 0.5 s** (`STRETCH_PAUSE`) in that audio are stretched: a pause of length `x` grows by `k·x²`, with one `k` per unit solved (bisection) so the unit fills its span, each pause capped at **1.5 s** (`STRETCH_MAX`). If the capped pauses can't fill it, the rest stays as silence at the end. Pauses are 10 ms frames below the clip's 95th-percentile level − 35 dB (`PAUSE_DB`), not counting edge silence; the restored gaps inside a merged block count as pauses too. Silence is inserted in the middle of each pause |
      | `banded_fine` | `banded`, but pauses of **≥ 0.25 s** (`STRETCH_PAUSE_FINE`) are stretched, so single sentences without long pauses can fill their span too |
 
      A merged block can use its members' spare time and the gaps between them, so an overrunning segment next to a short one needs less speed-up; every segment in the block gets the block's speed.
   3. **Mix:** the 24 kHz track → 44.1 kHz stereo, plus `bg_noise.wav`, scaled down if it would clip → `dubbed_vocals.wav`, `dubbed_audio.wav`, and `dubbed.mp4` (video copied, dub as track 1 and the default, original audio as track 2).
   4. `run.json` gets `stage: "dubbed"`, `voices`, `tts_style`, `tts_failed`, `dub` (`strategy`, `speed_floor` (banded / banded_fine only), `fitted`, `failed`, `units`, `merged`, `sped_up`, `min_speed`, `median_speed`, `max_speed`) and the `tts` / `dub` timings. Status `dubbed`.
-- **Failures:** a segment whose TTS fails gets `tts_error` ("Speech failed"). A fatal TTS error (bad key, no credit) sets status `error` with `failed_at: "synthesizing"`; the stage is unchanged, so the UI offers "Retry dub".
+- **Failures:** a segment whose TTS fails gets `tts_error` ("Speech failed"). A fatal TTS error (bad key, no credit) sets status `error` with `failed_at: "synthesizing"`; the stage is unchanged, so the UI offers "Retry dub". The clips made so far are saved in `chunks.json`, so Retry dub with the same voices and style only requests the rest.
 
 ### 5. Refit (`POST /v2/runs/{id}/refit`)
 - **Body:** `{"strategy": "merged"}`. Redoes only stage 2–4 of the dub (`_fit_step`) from the stored `tts/<id>.wav` clips, with **no API requests**: status `dubbing`, then `dubbed` with the new `dub` summary and per-segment `dub`. `dub/` is cleared first, since units change with the strategy.
@@ -155,14 +202,17 @@ From memory while the server knows the run, otherwise loaded from disk (`_load`)
 {
   "run_id": "…32 hex…", "version": 57,
   "status": "synthesizing",              // a running status, "diarized", "transcribed", "translated", "dubbed" or "error"
-  "stage": "translated",                 // last finished step: null (not yet diarized), "diarized", "transcribed", "translated", "dubbed"
+  "stage": "translated",                 // furthest step reached: null (not yet diarized), "diarized", "transcribed", "translated", "dubbed"
+  "stale": [],                           // finished stages made from an earlier input, after a redo: "translation", "dub", "lipsync"
   "name": "interview.mp4", "created": "2026-10-21T14:03:11",
   "language": "hi", "language_name": "Hindi", "range": [12.0, 95.5],
   "legacy": false, "num_speakers": 2,
-  "timings": {"separation": 41.2, "diarization": 18.3, "asr": 70.4, "translation": 12.1},
+  "timings": {"separation": 41.2, "diarization": 18.3, "asr": 70.4, "translation": 12.1, "review": 9.4},
   "asr_failed": 0, "asr_done": 23, "asr_total": 23,
   "target_language": "en", "target_language_name": "English",   // null without translation
   "translation_failed": 0, "translate_done": 22, "translate_total": 22,
+  "review": {"model": "google/gemma-4-31b-it", "requests": 1, "flagged": 5, "changed": 4, "failed": 0, "error": null},
+  "review_done": 22, "review_total": 22,
   "voices": {"1": "Kavya", "2": "Amit"},  // the last dub's voices, others suggested; {} without a target
   "tts_style": "news",                   // null = neutral
   "tts_failed": 0, "tts_done": 9, "tts_total": 22,
@@ -174,6 +224,9 @@ From memory while the server knows the run, otherwise loaded from disk (`_load`)
   "speakers": [{"speaker": 1, "segments": 14, "seconds": 61.3}, …],
   "segments": [{"id": 0, "speaker": 1, "start": 0.52, "end": 7.9, "text": "…" | null, "error": null,
                 "translation": "…" | null, "translation_error": null,
+                "translation_original": "…" | null,   // before the check, only for segments it edited
+                "review": {"issues": ["too_long"], "reason": "…", "model": "…", "changed": true, "reviewed": "…"} | null,
+                "review_error": null,
                 "tts": true, "tts_voice": "Kavya", "tts_duration": 6.2, "tts_error": null,
                 "dub": {"slot": 5.0, "tts_duration": 6.2, "vanilla_speed": 1.24, "speed": 1.08, "duration": 5.74,
                         "gain": 0.8, "unit": 3, "unit_size": 2} | null,
@@ -196,30 +249,37 @@ From memory while the server knows the run, otherwise loaded from disk (`_load`)
 {"run_id": "…", "name": "interview.mp4", "created": "…", "language": "hi", "range": null,
  "video": "input.mp4", "stage": "translated", "num_speakers": 2, "target_language": "en",
  "timings": {"separation": 41.2, "diarization": 18.3, "asr": 70.4, "translation": 12.1}, "asr_failed": 0,
- "translation_failed": 0, "translation_requests": 1}
+ "translation_failed": 0, "translation_requests": 1,
+ "review": {"model": "google/gemma-4-31b-it", "requests": 1, "flagged": 5, "changed": 4, "failed": 0, "error": null}}
 ```
 
 ## UI ([ui/index.html](ui/index.html))
 
-Single self-contained page, no external libraries, with light and dark themes following the system.
+Single self-contained page, no external libraries. The look follows Apple's design language: SF-style system font, a soft pastel gradient mesh behind translucent, blurred panels (top bar, sidebar, cards), large rounded corners, pill buttons and a blue-to-violet gradient accent. It is **light by default**; the ☀/☾ button in the top bar switches to a dark variant and remembers the choice (`localStorage`). The previous design is kept as `ui/index.backup.html`.
 
-- **Top bar:** brand, a step tracker **Upload → Diarize → Transcribe → Translate → Dub**, a link to the legacy UI, and **+ New video**.
+**Material 3 Expressive variant:** `ui/m3.html`, served at `/m3.html`. Same markup, script and endpoints as `index.html` (it is a copy with its own stylesheet), so a change to the page's behaviour has to be made in both. It loads Google Sans (regular, medium, semibold, bold; used for all text, no width or optical axes) and Material Symbols Rounded from Google Fonts (system fonts if offline; icons then show as their names). Design: M3 tonal colour roles for light and dark, with neutral black-and-white surfaces (only the primary, secondary and tertiary roles take the scheme's hue), in six **colour schemes** picked from the palette button in the top bar (Violet, the default; Lagoon; Forest; Citrus; Sunset; Rose; each sets `data-scheme` on `<html>` and is remembered in `localStorage`, applied before first paint; a saved scheme that no longer exists falls back to Violet), the expressive shape set (scalloped "cookie" / "sunny" shapes on the logo, drop zone and background), pill buttons that square off while pressed, spring motion, a morphing loading indicator, a wavy progress bar, an extended FAB for **New video**, past-run names that wrap and clip at two lines, a sidebar with no visible scrollbar and a sticky "Past runs" heading, and a run view where the page scrolls the segments panel as a whole (the action area, the segments and the texts below it) while the top bar and the left column (video, speaker timeline) stay in place; on narrow screens the left column scrolls with the page. Respects `prefers-reduced-motion`.
+
+- **Top bar:** brand, a step tracker **Upload → Diarize → Transcribe → Translate → Dub**, the theme button, and **+ New video**. There is no link to the legacy UI any more; `ui/legacy.html` is still served at `/legacy.html`.
+- **Step tracker:** the translation check, now a stage of its own, still counts as part of Translate while it runs.
 - **Step tracker states:** done ✓, running (spinner), waiting for you (filled accent), failed (!).
 - **Past runs sidebar:**
-  - every run with its name, date, language, segment count, portion and a status pill (Processing / Diarized / Transcribing / Transcribed / Translating / Translated / Generating speech / Mixing dub / Dubbed / Failed);
+  - every run with its name, date, language, segment count, portion and a status pill (Processing / Diarized / Transcribing / Transcribed / Translating / Checking translation / Translated / Generating speech / Mixing dub / Dubbed / Failed);
   - click to open; the open run is highlighted;
   - refreshed when a run changes stage, every 4 s while any run is processing, or with ↻;
   - on narrow screens it slides in from ☰.
+- **Redo a stage:** a collapsed **Redo a stage** group at the bottom of the action area (not for earlier jobs). **Redo transcription** (with a language picker, after a confirmation) and, once translated, **Redo translation** (with a target picker). The dub and lip-sync already have **Dub again** and **Lip-sync again**. Results after a redone stage show an **outdated** pill until they are run again.
 - **Upload view:**
-  - a drag-and-drop zone; then the video preview and a settings card.
+  - a drag-and-drop zone, and under it **Or use a YouTube link**: a URL box, a resolution list (720p, 480p, 360p, 240p, 144p) and **Download**. A progress bar and the title show while it downloads; errors (bad link, too long, live, unavailable) show under the box.
+  - once a file is chosen or a download is ready: the video preview and a settings card. A download plays from `/v2/youtube/<id>/video`, so **Set to playhead** works as for an upload. **Choose another file** on a download discards it and returns to the drop zone and link box.
   - **Spoken language** (required), and **Portion to process**: "From" / "To" in seconds, each with "Set to playhead", a bar showing the selection (click it to seek), and "Whole video". The end must be at least 0.5 s after the start.
-  - **Upload & diarize** shows upload progress (XHR), then opens the run.
-- **Run view, header:** name, language / portion / date, the status pill, **⤓ Dubbed MP4** and **Delete**.
-  - **⤓ Dubbed MP4** appears once the run is dubbed and downloads `dubbed_video_url` (with `?v=<dub timing>` so a re-dub isn't served from cache) as `<run name>_<target language>.mp4`. It plays the dub by default; the original audio is the second track. It's disabled while a step runs, since a re-dub rewrites the file.
+  - **Upload & diarize** shows upload progress (XHR), then opens the run. For a download the button reads **Start & diarize** (no upload to show).
+- **Run view, header:** name, language / portion / date, the status pill, **⤓ Dubbed MP4** (or **⤓ Lip-synced MP4**) and **Delete**.
+  - **⤓ Dubbed MP4** appears once the run is dubbed and downloads `dubbed_video_url` (with `?v=<dub timing>` so a re-dub isn't served from cache) as `<run name>_<target language>.mp4`. It plays the dub by default; the original audio is the second track. Once lip-synced it becomes **⤓ Lip-synced MP4**: `lipsync_video_url` (`?v=<lipsync timing>`) as `<run name>_<target language>_lipsynced.mp4`. It's disabled while a step runs, since a re-dub rewrites the file.
   - Delete asks for confirmation, then removes the run and returns to the upload view. It's hidden for earlier jobs and disabled while a step runs.
 - **Run view, left:**
-  - **Video.** Without a portion it plays from the local file at once; with one, from the server's cut once it exists.
-  - **Audio switch** (once dubbed): **Original / Dubbed**. In Dubbed mode the video is muted and `dubbed_audio.wav` plays in a hidden `<audio>` kept in sync (play, pause, seek, rate, volume; re-synced when more than 0.25 s off).
+  - The left column stays in place while the right side (action area and segments) scrolls with the page, and the top bar stays pinned. Narrow screens scroll everything together.
+  - **Video.** Without a portion it plays from the local file at once; with one, from the server's cut once it exists. Once lip-synced, `lipsynced.mp4` plays instead.
+  - **Audio switch** (once dubbed): **Original / Dubbed**. In Dubbed mode the video is muted and `dubbed_audio.wav` plays in a hidden `<audio>` kept in sync (play, pause, seek, rate, volume; re-synced when more than 0.25 s off). With the lip-synced video, the video is always muted and the hidden `<audio>` plays `dubbed_audio.wav` or, in Original mode, the audio of `input_url`.
   - **Speaker timeline:** one lane per speaker with the segments placed in time, a moving playhead, click a lane to seek, and the segment under the playhead outlined.
   - **Legend:** per speaker, segment count and total speech time.
 - **Run view, right:**
@@ -229,15 +289,17 @@ Single self-contained page, no external libraries, with light and dark themes fo
     - `diarized`: the speaker and segment counts, a **Then translate to** picker ("No translation" or one of the 23 languages; defaults to English, or Hindi for English speech) and **Transcribe & translate · <language> → <target>** (just **Transcribe** with no target).
     - `transcribing`: a progress bar with `done / total`, noting that translation follows.
     - `translating`: ✓ Transcribed with its counts, then a second bar **Translating → <target>** with `done / total`.
-    - `translated`: ✓ Transcribed and ✓ Translated, each with count, time and failures, then a **voice picker** (one dropdown per speaker, every voice grouped by its recording language, the target language first, marked F / M; preset to the suggested voices), a **Speaking style** picker (Neutral or one of the 14 styles; preset to the last dub's), a **Fitting** picker (`vanilla` / `merged` / `banded` / `banded_fine`, with the strategy's description below it) and **Dub · <target>**.
+    - `reviewing`: ✓ Transcribed and ✓ Translated, then a bar **Checking translation** with `done / total`.
+    - `translated`: ✓ Transcribed and ✓ Translated, each with count, time and failures (Translated adds "checked by <model>: n edited, m flagged", failures, or "check failed"). For a translated run (target ≠ spoken language) a **Translation check** block: state ("Not checked yet" / "n of m checked"), **Edit prompt** (opens a dialog with the run's system prompt in a text area, **Load default**, **Cancel**, **Save**; a custom prompt shows "· custom" on the button) and **Check translation** / **Retry check** / **Re-run check** (`POST /review`; re-running asks first, since it undoes the check's edits). Then a **voice picker** (one dropdown per speaker, every voice grouped by its recording language, the target language first, marked F / M; preset to the suggested voices), a **Speaking style** picker (Neutral or one of the 14 styles; preset to the last dub's), a **Fitting** picker (`vanilla` / `merged` / `banded` / `banded_fine`, with the strategy's description below it) and **Dub · <target>**.
     - `synthesizing`: a bar **Generating speech** with `done / total`. `dubbing`: "Fitting and mixing the dub" with a spinner.
-    - `dubbed`: ✓ Dubbed · <strategy> (· <style>) with how many segments were sped up, min–max and median speed, merged blocks, failures, and links to `dubbed.mp4` and `dubbed_audio.wav`. The **Fitting** picker with **Refit** (enabled when another strategy is picked; no API requests), and the voice and style pickers with **Dub again** (TTS redone, with the picked strategy). A new style always needs Dub again, since it changes the TTS audio. A **Lip-sync** button (Lip-sync again / Retry lip-sync). Once lip-synced: ✓ Lip-synced with parts kept, synced seconds, parts left as the original, time, and links to `lipsynced.mp4` (open / download).
+    - `dubbed`: ✓ Dubbed · <strategy> (· <style>) with how many segments were sped up, min–max and median speed, merged blocks, failures, and links to `dubbed.mp4` and `dubbed_audio.wav`. The **Fitting** picker with **Refit** (enabled when another strategy is picked; no API requests), and the voice and style pickers with **Dub again** (TTS redone for segments whose voice or style changed, with the picked strategy). A new style always needs Dub again, since it changes the TTS audio. A **Lip-sync** button (Lip-sync again / Retry lip-sync). Once lip-synced: ✓ Lip-synced with parts kept, synced seconds, parts left as the original, time, and links to `lipsynced.mp4` (open / download).
     - `lipsync_queued` / `lipsync_analysing` / `lipsyncing`: the dub rows, then "Waiting for the GPU" or "Finding who is speaking" (spinner), then a **progress bar** of seconds of video done, labelled with the stage and part ("Lip-syncing part 2 of 6", "Checking…", "Putting the video together") and the time left. The run's pill shows Waiting for GPU / Lip-syncing, then Lip-synced.
     - After a failed dub: the error plus **Retry dub**.
     - `transcribed` (no target, or a failed translation): ✓ Transcribed plus a **Translate to** picker and **Translate** / **Retry translation** with the error. Not for earlier jobs.
     - After a failed transcription: the error plus **Retry transcription**.
   - **Segment text:** "Not transcribed yet" before ASR, a shimmering placeholder while waiting, the transcript the moment it arrives (briefly highlighted), "(no speech recognised)" for empty text, or "Transcription failed" with the error as a tooltip.
   - **Segment translation:** a second line under the transcript (accent colour, left rule). A shimmering placeholder while its batch is pending, the translation the moment its batch arrives (briefly highlighted), or "Translation failed" with the error as a tooltip. Hidden for segments with no text and before translation.
+  - **Segment check line** (under the translation, only for segments with issues or a failed check): a tag **Edited** / **Original kept** / **Flagged** (an unapplied too-long rewrite), the issue tags (too long, punctuation, broken sentence, mistranslation, too literal, untranslated), **Revert** / **Use edit** (switches with `POST /segments/{id}/translation`; on a dubbed run a toast says to dub again), the reason, and the other version (the original struck through, or the unused edit). "Check failed" with the error as a tooltip.
   - **Segment dub line:** "Generating speech…" while pending; then ▶ (plays that segment's TTS clip, before speed-up), the voice, a **speed badge** (`1.00×` green, up to `1.30×` amber, above red) and "TTS 6.2 s → slot 5.0 s". The badge appears as soon as the clip arrives (computed from its length) and is replaced by the applied speed after the mix. In a merged block the line adds "block of N" and, when it differs, "(alone 1.24×)": the speed the segment would need on its own. With `banded` / `banded_fine`, also "(needs 1.10×)" when the floor raised it, "pauses +0.62 s" and "ends 0.30 s early" when the stretch couldn't fill the slot; the summary shows the floor. "Speech failed" / "Dub failed" with the error as a tooltip.
   - **Live updates:** rows are updated in place, so scroll position and highlighting are kept.
 - **URL:** `#run=<id>` keeps the open run across reloads.
@@ -247,13 +309,14 @@ Single self-contained page, no external libraries, with light and dark themes fo
 
 ```
 storage/<run_id>/
-├── original.<ext>     # the upload as sent, only with a portion
+├── original.<ext>     # the upload as sent (or the YouTube download), only with a portion
 ├── input.<ext>        # the video the run works on (input.mp4 when trimmed)
 ├── run.json           # name, language, portion, stage, target, voices, dub summary, timings (written at "diarized", updated after each step)
 ├── audio.wav, vocals.wav, bg_noise.wav, vocals_16k.wav
 ├── diarization.json, pauses.json
 ├── chunks.json        # segments; text filled in by ASR, translation by translation
 ├── translation_raw/   # every translation request and raw response (no API key)
+├── review_raw/        # every translation-check request and raw response (no API key); dropped.json: edits not applied, and why
 ├── tts/0000.wav …     # TTS clip per segment, as returned
 ├── dub/0000.wav …     # the clip after speed-up and gain, as placed in the dub
 ├── dubbed_vocals.wav, dubbed_audio.wav   # dub track alone / mixed with bg_noise (44.1 kHz stereo)
@@ -265,7 +328,8 @@ storage/<run_id>/
 
 ## Limitations
 - **Polling, not push:** the UI polls about every 0.8 s, so a transcript shows up within a second of its request returning.
-- **One request at a time:** ASR sends one request at a time (the API rate-limits), so segments arrive one by one, a few seconds apart. Translation starts only once ASR has finished, and arrives batch by batch (a short video is usually a single batch).
+- **One request at a time:** ASR sends one request at a time (the API rate-limits), so segments arrive one by one, a few seconds apart. Translation starts only once ASR has finished, and arrives batch by batch (a batch holds only a few segments, so even a short video takes several).
+- **The check's length budget is an estimate:** a fixed 14 characters per second for every language until `CHARS_PER_SEC` is tuned, so it can over- or under-trim some languages.
 - **Speed-ups only:** clips are only sped up (per segment, or per merged block). Speeds aren't capped, so a long translation in a short slot can play very fast; a short one leaves silence after it. TTS edge silence counts toward the clip length.
 - **TTS one request at a time,** so a long video takes a while; the per-segment progress shows it.
 - **One target per run:** re-translating into another language isn't offered; `POST /translate` only acts on a `transcribed` run.

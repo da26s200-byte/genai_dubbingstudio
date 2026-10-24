@@ -7,9 +7,9 @@ from pathlib import Path
 import requests
 
 try:
-    from .asr import BACKOFF, MAX_WAIT, RETRIES, api_key
+    from .asr import BACKOFF, MAX_WAIT, RETRIES, RETRY_AFTER_MAX, api_key
 except ImportError:
-    from asr import BACKOFF, MAX_WAIT, RETRIES, api_key
+    from asr import BACKOFF, MAX_WAIT, RETRIES, RETRY_AFTER_MAX, api_key
 
 API_URL = "https://api.bodhan.ai/v1/audio/speech"
 MODEL = "indic-speak"
@@ -99,11 +99,20 @@ def assign_voices(speakers, lang, chosen=None):
 
 
 def synthesize_chunks(
-    jdir: Path, chunks: list[dict], lang: str, voices: dict | None = None, progress=None, style: str | None = None
+    jdir: Path,
+    chunks: list[dict],
+    lang: str,
+    voices: dict | None = None,
+    progress=None,
+    style: str | None = None,
+    reuse: bool = False,
 ) -> dict:
     """Read each chunk's translation aloud into tts/<id>.wav. `voices` maps speaker -> voice (speakers left
-    out are assigned automatically); `style` is one of STYLES, or None for the neutral reading. `progress()`
-    is called once after the reset and then after each chunk with a translation. Returns stats."""
+    out are assigned automatically); `style` is one of STYLES, or None for the neutral reading. With `reuse`,
+    clips already made from the same text with the same voice and style are kept (a clip from before tts_text
+    was stored counts as made from the current text), so a retry only requests the failed or missing
+    ones. `progress()` is called once after the reset and then after each chunk with a translation. chunks.json
+    is written even when a fatal error stops the run. Returns stats."""
     key = api_key("tts")
     out_dir = jdir / "tts"
     out_dir.mkdir(exist_ok=True)
@@ -112,34 +121,47 @@ def synthesize_chunks(
     instructions = json.dumps({"lang": lang, **({"style": style} if style else {})})
 
     for c in chunks:
-        # a job can be re-voiced; drop the previous synthesis results first
-        for k in ("tts_error", "tts_voice", "tts_duration"):
+        # a job can be re-voiced; drop the previous synthesis results first, unless reusable
+        if (
+            reuse
+            and c.get("tts_file")
+            and (jdir / c["tts_file"]).exists()
+            and c.get("tts_voice") == voices[c["speaker"]]
+            and "tts_style" in c
+            and c["tts_style"] == style
+            and c.get("tts_text", c.get("translation")) == c.get("translation")
+        ):
+            continue
+        for k in ("tts_error", "tts_voice", "tts_duration", "tts_style", "tts_text"):
             c.pop(k, None)
         c["tts_file"] = None
     if progress:
         progress()
 
-    for c in chunks:
-        text = c.get("translation")
-        if not text:
-            continue
-        voice = voices[c["speaker"]]
-        try:
-            audio = _request(text, voice, instructions, key)
-        except FatalTTSError:
-            raise
-        except Exception as exc:
-            c["tts_error"] = str(exc)
-        else:
-            path = out_dir / f"{c['id']:04d}.wav"
-            path.write_bytes(audio)
-            c["tts_file"] = f"tts/{path.name}"
-            c["tts_voice"] = voice
-            c["tts_duration"] = _duration(path)
-        if progress:
-            progress()
-
-    (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
+    try:
+        for c in chunks:
+            text = c.get("translation")
+            if not text or c["tts_file"]:
+                continue
+            voice = voices[c["speaker"]]
+            try:
+                audio = _request(text, voice, instructions, key)
+            except FatalTTSError:
+                raise
+            except Exception as exc:
+                c["tts_error"] = str(exc)
+            else:
+                path = out_dir / f"{c['id']:04d}.wav"
+                path.write_bytes(audio)
+                c["tts_file"] = f"tts/{path.name}"
+                c["tts_voice"] = voice
+                c["tts_style"] = style
+                c["tts_text"] = text
+                c["tts_duration"] = _duration(path)
+            if progress:
+                progress()
+    finally:
+        (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
     return {
         "failed": sum(1 for c in chunks if c.get("tts_error")),
         "voices": {str(s): v for s, v in voices.items()},
@@ -179,8 +201,8 @@ def _request(text, voice, instructions, key) -> bytes:
                 raise FatalTTSError(error)
             if res.status_code != 429 and res.status_code < 500:
                 raise RuntimeError(error)
-            try:  # honour the server's Retry-After (seconds) when it sends one
-                wait = min(max(float(res.headers.get("Retry-After", "")), wait), MAX_WAIT)
+            try:  # honour the server's Retry-After (seconds) when it sends one, up to RETRY_AFTER_MAX
+                wait = max(min(float(res.headers.get("Retry-After", "")), RETRY_AFTER_MAX), wait)
             except ValueError:
                 pass
         if attempt < RETRIES:

@@ -16,6 +16,7 @@ WORKERS = 1  # concurrent API requests; the API rate-limits (429) at 4
 RETRIES = 5  # extra attempts on 429 / 5xx / network errors
 BACKOFF = 5  # seconds before the first retry, doubled each attempt
 MAX_WAIT = 60  # cap on a single retry wait
+RETRY_AFTER_MAX = 300  # cap on a wait the server asks for (Retry-After); above MAX_WAIT so we don't retry early
 TIMEOUT = 60  # seconds per request
 
 # Languages accepted by the Bodhan speech-to-text API
@@ -69,10 +70,13 @@ def api_key(service: str) -> str:
 
 
 def transcribe_chunks(jdir: Path, chunks: list[dict], language: str, progress=None) -> int:
-    """Fill chunk["text"] for every chunk via the Bodhan API. Returns the number of failed chunks.
-    `progress()` is called after each chunk, so the caller can publish results as they arrive."""
+    """Fill chunk["text"] via the Bodhan API for every chunk without text, or whose last attempt failed; chunks
+    already transcribed are kept, so a retry only sends the rest. Returns the number of failed chunks.
+    `progress()` is called after each chunk, so the caller can publish results as they arrive. chunks.json
+    is written even when a fatal error stops the run, so a retry keeps what arrived."""
     key = api_key("asr")
-    paths = _cut_chunks(jdir, chunks)
+    todo = [c for c in chunks if c.get("text") is None or c.get("error")]
+    paths = _cut_chunks(jdir, todo)
     lock = threading.Lock()  # chunks are changed and reported one at a time, even with several workers
 
     def work(item):
@@ -86,15 +90,17 @@ def transcribe_chunks(jdir: Path, chunks: list[dict], language: str, progress=No
             text, error = None, str(exc)
         with lock:
             chunk["text"] = text
+            chunk.pop("error", None)
             if error:
                 chunk["error"] = error
             if progress:
                 progress()
 
-    with ThreadPoolExecutor(WORKERS) as pool:
-        list(pool.map(work, zip(chunks, paths)))
-
-    (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
+    try:
+        with ThreadPoolExecutor(WORKERS) as pool:
+            list(pool.map(work, zip(todo, paths)))
+    finally:
+        (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
     return sum(1 for c in chunks if c.get("error"))
 
 
@@ -145,8 +151,8 @@ def _transcribe_one(path: Path, language: str, key: str) -> str:
                 raise FatalASRError(error)
             if res.status_code != 429 and res.status_code < 500:
                 raise RuntimeError(error)
-            try:  # honour the server's Retry-After (seconds) when it sends one
-                wait = min(max(float(res.headers.get("Retry-After", "")), wait), MAX_WAIT)
+            try:  # honour the server's Retry-After (seconds) when it sends one, up to RETRY_AFTER_MAX
+                wait = max(min(float(res.headers.get("Retry-After", "")), RETRY_AFTER_MAX), wait)
             except ValueError:
                 pass
         if attempt < RETRIES:

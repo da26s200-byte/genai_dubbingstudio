@@ -1,15 +1,17 @@
 import json
 import re
+import threading
 import time
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
 
 try:
-    from .asr import BACKOFF, MAX_WAIT, RETRIES, api_key
+    from .asr import BACKOFF, MAX_WAIT, RETRIES, RETRY_AFTER_MAX, api_key
 except ImportError:
-    from asr import BACKOFF, MAX_WAIT, RETRIES, api_key
+    from asr import BACKOFF, MAX_WAIT, RETRIES, RETRY_AFTER_MAX, api_key
 
 # Chat-completions transport. The docs also describe POST /translate, but the live
 # gateway returns 404 for it; this route is the one the console quickstart uses.
@@ -18,10 +20,17 @@ MODEL = "indic-translate"
 TARGET_SCRIPT = "codemix"  # native script, with common English words kept in English; not offered for "en"
 TIMEOUT = 120  # seconds per request; a full batch takes longer than one ASR chunk
 
+# The gateway allows about 16 requests per 60 s for this model (the 17th in a burst gets a 429 with
+# Retry-After), whatever the per-key headers say. Stay under it: at most RATE_LIMIT sends per RATE_WINDOW.
+RATE_LIMIT = 15
+RATE_WINDOW = 61  # seconds; the real window is 60, plus a second of margin
+_sent = deque()  # monotonic times of recent sends, shared by every job
+_sent_lock = threading.Lock()
+
 # Batching: several chunks per request saves rate limit and gives the model context.
 # The context window is 32K tokens for input + output. 4000 characters stays far below
 # it even for Indic scripts, which take more tokens per character than English.
-MAX_BATCH_CHARS = 4000
+MAX_BATCH_CHARS = 700
 MAX_BATCH_CHUNKS = 30
 MARKER = re.compile(r"^\s*\[(\d+)\]\s*(.*)$")
 
@@ -62,31 +71,35 @@ class BatchError(RuntimeError):
 
 
 def translate_chunks(jdir: Path, chunks: list[dict], source: str, target: str, progress=None) -> dict:
-    """Fill chunk["translation"] for every chunk with text. Returns request stats.
-    `progress()` is called after each batch, so the caller can publish translations as they arrive."""
-    todo = [c for c in chunks if c.get("text")]
+    """Fill chunk["translation"] for every chunk with text and no translation yet (or a failed one); chunks
+    already translated are kept, so a retry only sends the rest. The caller clears translations made for
+    another target. Returns request stats. `progress()` is called after each batch, so the caller can
+    publish translations as they arrive. chunks.json is written even when a fatal error stops the run."""
+    todo = [c for c in chunks if c.get("text") and c.get("translation") is None]
+    for c in todo:
+        c.pop("translation_error", None)
     stats = {"requests": 0, "rate_limits": {}, "attempts": 0, "raw_dir": jdir / "translation_raw"}
 
-    if source == target:
-        for c in todo:
-            c["translation"] = c["text"]
-    else:
-        stats["raw_dir"].mkdir(exist_ok=True)
-        key = api_key("translate")
-        langs = {"target_language_code": target}
-        if target != "en":  # the API rejects codemix for English
-            langs["target_script"] = TARGET_SCRIPT
-        if source in LANGUAGES:  # bhb / bho can be transcribed but aren't translation codes
-            langs["source_language_code"] = source
-        for batch in _batches(todo):
-            _translate_batch(batch, langs, key, stats)
-            if progress:
-                progress()
-
-    for c in chunks:
-        c.setdefault("translation", None)
-
-    (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
+    try:
+        if source == target:
+            for c in todo:
+                c["translation"] = c["text"]
+        else:
+            stats["raw_dir"].mkdir(exist_ok=True)
+            key = api_key("translate")
+            langs = {"target_language_code": target}
+            if target != "en":  # the API rejects codemix for English
+                langs["target_script"] = TARGET_SCRIPT
+            if source in LANGUAGES:  # bhb / bho can be transcribed but aren't translation codes
+                langs["source_language_code"] = source
+            for batch in _batches(todo):
+                _translate_batch(batch, langs, key, stats)
+                if progress:
+                    progress()
+    finally:
+        for c in chunks:
+            c.setdefault("translation", None)
+        (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
     stats["failed"] = sum(1 for c in chunks if c.get("translation_error"))
     return stats
 
@@ -182,12 +195,26 @@ def _save_raw(stats, payload, res=None, error=None):
     path.write_text(json.dumps(record, indent=2, ensure_ascii=False))
 
 
+def _throttle():
+    """Block until another request fits in the rate window, then count it. Retries count too."""
+    with _sent_lock:
+        while True:
+            now = time.monotonic()
+            while _sent and now - _sent[0] >= RATE_WINDOW:
+                _sent.popleft()
+            if len(_sent) < RATE_LIMIT:
+                _sent.append(now)
+                return
+            time.sleep(_sent[0] + RATE_WINDOW - now)
+
+
 def _request(text, langs, key, stats):
     """POST one translation. Returns (translation, truncated)."""
     error = "unknown error"
     payload = {"model": MODEL, "messages": [{"role": "user", "content": text}], **langs}
     for attempt in range(RETRIES + 1):
         wait = min(BACKOFF * 2**attempt, MAX_WAIT)
+        _throttle()
         try:
             res = requests.post(
                 API_URL,
@@ -201,7 +228,7 @@ def _request(text, langs, key, stats):
         else:
             _save_raw(stats, payload, res=res)
             stats["requests"] += 1
-            for h in ("x-ratelimit-limit-requests", "x-ratelimit-limit-parallel-requests"):
+            for h in ("X-Ratelimit-Api_key-Limit-Requests", "X-Ratelimit-Api_key-Limit-Max_parallel_requests"):
                 if h in res.headers:
                     stats["rate_limits"][h] = res.headers[h]
 
@@ -227,8 +254,8 @@ def _request(text, langs, key, stats):
                 raise BatchError(error)
             if res.status_code != 429 and res.status_code < 500:
                 raise RuntimeError(error)
-            try:  # honour the server's Retry-After (seconds) when it sends one
-                wait = min(max(float(res.headers.get("Retry-After", "")), wait), MAX_WAIT)
+            try:  # honour the server's Retry-After (seconds) when it sends one, up to RETRY_AFTER_MAX
+                wait = max(min(float(res.headers.get("Retry-After", "")), RETRY_AFTER_MAX), wait)
             except ValueError:
                 pass
         if attempt < RETRIES:

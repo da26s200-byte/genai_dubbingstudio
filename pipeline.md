@@ -4,7 +4,7 @@ Living description of what the pipeline currently does. Update this file wheneve
 
 > The main UI at `/` now runs the **studio flow** (upload → diarize → transcribe on request, with past runs), documented in [pipeline_final.md](pipeline_final.md). This file describes the full pipeline, whose endpoints are unchanged; its UI is now `ui/legacy.html`, served at `/legacy.html`.
 
-_Last updated: 2026-10-21 (portion selection; steps run in the background with per-segment progress; three user-started steps: transcribe → translate → speech & dub; loadable checkpoints; fitting merges same-speaker chunks less than 1 s apart; ASR chunking v4: global split, runs break at 4 s gaps; diarization drops turns that are silent in the vocals stem; dubbing's final mix and mux moved into `_mix_and_mux`, shared with the studio's speed-up-only dub; tts.synthesize_chunks takes an optional speaking style)_
+_Last updated: 2026-10-21 (portion selection; steps run in the background with per-segment progress; three user-started steps: transcribe → translate → speech & dub; loadable checkpoints; fitting merges same-speaker chunks less than 1 s apart; ASR chunking v4: global split, runs break at 4 s gaps; diarization drops turns that are silent in the vocals stem; dubbing's final mix and mux moved into `_mix_and_mux`, shared with the studio's speed-up-only dub; tts.synthesize_chunks takes an optional speaking style. 2026-10-22: `Retry-After` honoured up to 300 s; ASR, translation and TTS skip chunks already done and write chunks.json even on a fatal error, so a retry only resends what failed)_
 
 ## Overview
 
@@ -46,7 +46,7 @@ video ─► ffmpeg ─► audio.wav ─► Demucs htdemucs ─┬─► vocals.
                                                                                           ▼
                                                                               chunks.json (with text)
                                                                                           │
-                                       batches of ≤30 chunks / ≤4000 chars ─► Bodhan /translate (one at a time)
+                                       batches of ≤30 chunks / ≤700 chars ─► Bodhan /translate (one at a time)
                                                                                           ▼
                                                                      chunks.json (with text + translation)
                                                                                           │
@@ -98,7 +98,7 @@ The record's `stage` is the last finished step (`transcribed`, `translated` or `
 | Status | Done / total fields | A chunk counts as done when |
 |---|---|---|
 | `transcribing` | `asr_done` / `asr_total` | it has `text` or an `error`. Reported after every chunk |
-| `translating` | `translate_done` / `translate_total` (chunks with text) | it has a `translation` or a `translation_error`. Reported after every **batch** (up to 30 chunks), so translations arrive in groups |
+| `translating` | `translate_done` / `translate_total` (chunks with text) | it has a `translation` or a `translation_error`. Reported after every **batch** (up to 30 chunks, ≤700 chars), so translations arrive in groups |
 | `synthesizing` | `tts_done` / `tts_total` (chunks with a translation) | it has a `tts_file` or a `tts_error`. Reported once after the previous run's TTS fields are cleared, then after every chunk |
 
 ### 1. Upload (`POST /upload`)
@@ -210,15 +210,16 @@ The history and reasoning behind the chunking rules are in [chunking_strategy.md
 `start` / `end` are the speech span (used for display and timing). `cut_start` / `cut_end` are what to cut from `vocals_16k.wav` for ASR. `text` is filled in by stage 6.
 
 ### 6. ASR (status `transcribing`, `asr.transcribe_chunks`)
-1. **Cut audio:** each chunk's `[cut_start, cut_end]` of `vocals_16k.wav` is written to `chunks/<id>.wav` (16 kHz mono PCM16, zero-padded id, e.g. `0007.wav`). The files are kept for debugging.
+0. **Only chunks still to do:** chunks whose `text` is `null` or that have an `error`. Chunks already transcribed are kept, so a retry only sends the rest.
+1. **Cut audio:** each such chunk's `[cut_start, cut_end]` of `vocals_16k.wav` is written to `chunks/<id>.wav` (16 kHz mono PCM16, zero-padded id, e.g. `0007.wav`). The files are kept for debugging.
 2. **Transcribe:** each file is sent to `POST https://api.bodhan.ai/v1/audio/transcriptions` with `model=indic-transcribe`, `language=<user's choice>` and a bearer-token key. Requests are sent **one at a time** (`WORKERS = 1`), with a 60 s timeout each. 4 in parallel hit the API's rate limit: 21 of 37 chunks failed with 429. The API docs say up to 30 s of audio per request, but that isn't reliable; chunks are at most 20 s including padding (`MAX_AUDIO`).
 3. **Errors:**
-   - 429, 5xx and network errors are retried up to 5 times, waiting 5, 10, 20, 40 and 60 s (capped at `MAX_WAIT`). If the server sends a `Retry-After` header, that value is used instead (still capped at 60 s).
+   - 429, 5xx and network errors are retried up to 5 times, waiting 5, 10, 20, 40 and 60 s (capped at `MAX_WAIT`). If the server sends a `Retry-After` header (in seconds) asking for longer, that is waited instead, up to 300 s (`RETRY_AFTER_MAX`).
    - The Bodhan dashboard logs successful requests as `openai/indic-transcribe` and requests throttled at the gateway as `indic-transcribe`. It's the same model.
    - 401, 402 or 403 (key or credit problem) fails the **whole job**.
    - Any other failure only fails that chunk: `text` becomes `null` and an `error` field holds the message.
 4. **Progress:** after every chunk, its `text` (or `error`) is set and `progress()` is called, under a lock so several workers wouldn't interleave. The UI shows each transcript as it arrives.
-5. `chunks.json` is rewritten with the text (UTF-8, native script).
+5. `chunks.json` is rewritten with the text (UTF-8, native script), even when a fatal error stops the step, so a retry keeps the transcripts that arrived. A chunk that succeeds on a retry loses its old `error`.
 
 Supported languages (25, as listed by the API): as, bn, bhb, bho, brx, doi, en, gu, hi, kn, ks, kok, mai, ml, mni, mr, ne, or, pa, sa, sat, sd, ta, te, ur.
 
@@ -238,9 +239,10 @@ Uses the chat-completions transport, `POST https://api.bodhan.ai/v1/chat/complet
 
 1. **Skip cases:**
    - Chunks without text (ASR failed) aren't translated. Their `translation` stays `null`.
+   - Chunks that already have a `translation` are kept, so a retry only sends the chunks that are missing or failed (their `translation_error` is cleared first). Clearing translations made for another target is the caller's job.
    - If `target_language` equals `language`, the text is copied and no requests are made.
-2. **Batching (rate limits and context).** Consecutive chunks are packed into batches of at most `MAX_BATCH_CHUNKS` = 30 chunks and `MAX_BATCH_CHARS` = 4000 characters of source text.
-   - **Context:** the model's context window is 32K tokens for input plus output. 4000 characters stays far below that even for Indic scripts, which use more tokens per character than English.
+2. **Batching (rate limits and context).** Consecutive chunks are packed into batches of at most `MAX_BATCH_CHUNKS` = 30 chunks and `MAX_BATCH_CHARS` = 700 characters of source text (lowered from 4000: batches of ~2,500 chars made the model leave a third of the output in English; single chunks translated fully, small batches are untested). A chunk longer than 700 chars goes in a batch of its own.
+   - **Context:** the model's context window is 32K tokens for input plus output. 700 characters stays far below that even for Indic scripts.
    - **Rate limits:** a 10-minute video is usually 2–5 requests instead of one per chunk. The model also sees neighbouring sentences, so the translation has context.
 3. **Markers.** Each chunk in a batch is sent as one line `[i] <text>`, with lines separated by blank lines. A single-chunk batch is sent without a marker.
 4. **Mapping back (`_parse`):** the output is split on the `[i]` markers. Every marker `1..n` must appear exactly once, and there can be no text before the first marker. Lines without a marker are joined onto the previous chunk.
@@ -251,12 +253,13 @@ Uses the chat-completions transport, `POST https://api.bodhan.ai/v1/chat/complet
 
    If a single chunk still fails, it gets a `translation_error`.
 6. **Errors and retries:**
-   - **Retries:** 429, 5xx and network errors are retried exactly like ASR (5 retries, waits of 5–60 s, `Retry-After` honoured). Retries count against the API's request limit.
+   - **Throttle:** the `indic-translate` model allows about 16 requests per 60 s (measured: the 17th request in a burst got a 429 with `Retry-After: 56`; the per-key header limit of 120 isn't the one that binds). `_throttle()` sends at most `RATE_LIMIT` = 15 requests per `RATE_WINDOW` = 61 s, shared by all jobs, and sleeps when the window is full. Retries count too.
+   - **Retries:** 429, 5xx and network errors are retried exactly like ASR (5 retries, waits of 5–60 s, `Retry-After` honoured up to 300 s). With the throttle a 429 should be rare; the server's `Retry-After` (about 56 s) overrides the shorter backoff.
    - **Fails the whole job:** 401 (bad key) or `unsupported_language`.
    - **Fails only the batch's chunks:** any other 4xx, or retries running out. Those chunks get a `translation_error`, and the batch isn't bisected, because that would only add more requests.
-7. **Rate-limit headers:** the API publishes its limits in `x-ratelimit-limit-requests` and `x-ratelimit-limit-parallel-requests`. Their latest values are returned as `translation_rate_limits`.
+7. **Rate-limit headers:** the API publishes its limits in `X-Ratelimit-Api_key-Limit-Requests` and `X-Ratelimit-Api_key-Limit-Max_parallel_requests` (the limits seen so far are 120 requests and 10 parallel per key). Their latest values are returned as `translation_rate_limits`.
 8. **Progress:** `progress()` is called after every top-level batch (including its bisected halves), so the UI fills in translations batch by batch.
-9. `chunks.json` is rewritten with `translation` (and `translation_error` where one occurred) on every chunk.
+9. `chunks.json` is rewritten with `translation` (and `translation_error` where one occurred) on every chunk, even when a fatal error stops the step, so a retry keeps the batches that arrived.
 10. **Raw responses** are stored for every attempt, including retries, failed requests and split batches, in `translation_raw/<attempt>.json`, numbered from `0001` in the order sent. Each file holds:
    - `attempt` and `time` (UTC);
    - `url`;
@@ -278,7 +281,7 @@ The response is a WAV file (PCM16, 24 kHz, mono).
 1. **Voices (`assign_voices`):** each diarized speaker gets one distinct voice for the whole video.
    - **User's choice:** each speaker the user picked a voice for in step 2 keeps it. Any speaker left out gets a voice automatically, taken from the voices nobody picked. Two speakers may be given the same voice on purpose.
    - **Before step 2,** the same automatic assignment, with nothing chosen, is returned as `suggested_voices`.
-   - **Re-dubbing:** each chunk's previous `tts_error`, `tts_voice` and `tts_duration` are cleared, and `tts_file` set to null, for all chunks before the first request. `progress()` is called once then, and again after every chunk with a translation, so the UI can show which segments have speech.
+   - **Re-dubbing:** each chunk's previous `tts_error`, `tts_voice`, `tts_style`, `tts_text` and `tts_duration` are cleared, and `tts_file` set to null, for all chunks before the first request. With `reuse=True` (the studio flow only; this pipeline always redoes everything), a chunk whose clip still exists and was made from the same text with the same voice and style (`tts_text` and `tts_style`, stored per chunk; a clip from before `tts_text` was stored counts as made from the current text) is kept and not requested again. `progress()` is called once then, and again after every chunk with a translation, so the UI can show which segments have speech.
    - **Order:** the target language's own voices come first, alternating female and male. For Hindi that's Kavya → Amit → Suhani.
    - **More speakers than voices:** every other voice is used next, in table order. Any voice can read any language.
    - **English target:** there are no English-recorded voices, so it uses the Hindi pool (`FALLBACK_LANG`).
@@ -286,12 +289,13 @@ The response is a WAV file (PCM16, 24 kHz, mono).
 2. **Language:** `instructions` = `{"lang": <target_language>}`. No style is sent here, so every voice gives its neutral reading. (`synthesize_chunks` takes an optional `style`, one of `tts.STYLES`, added to `instructions`; only the studio flow passes one.)
 3. **One request per chunk, one at a time:** the input is the chunk's `translation`. Chunks are at most 20 s of source speech, which fits the API's "a sentence or two, about 30 s" guidance. Chunks without a translation are skipped.
 4. **Errors and retries:**
-   - **Retries:** 429, 5xx and network errors are retried exactly like ASR (5 retries, waits of 5–60 s, `Retry-After` honoured).
-   - **Fails the whole job:** 401, 402 or 403.
+   - **Retries:** 429, 5xx and network errors are retried exactly like ASR (5 retries, waits of 5–60 s, `Retry-After` honoured up to 300 s).
+   - **Fails the whole job:** 401, 402 or 403. `chunks.json` is still written with the clips made so far.
    - **Fails only that chunk:** any other error, or a 200 whose body isn't a WAV. The chunk gets a `tts_error`.
 5. **Output:** `tts/<id>.wav` (zero-padded id, the same numbering as `chunks/`). Each chunk gains:
    - `tts_file`: the relative path, or `null`;
    - `tts_voice`;
+   - `tts_style`: the style the clip was made with (`null` for neutral);
    - `tts_duration`: seconds of generated speech. Comparing it with `end - start`, the chunk's slot in the video, shows where the dub would overrun.
    `chunks.json` is rewritten.
 
@@ -419,7 +423,7 @@ The job record in `/status` once step 3 finishes. It's the checkpoint record (st
   "translation_seconds": 14.2,
   "translation_failed": 0,
   "translation_requests": 3,
-  "translation_rate_limits": {"x-ratelimit-limit-requests": "...", "x-ratelimit-limit-parallel-requests": "..."},
+  "translation_rate_limits": {"X-Ratelimit-Api_key-Limit-Requests": "...", "X-Ratelimit-Api_key-Limit-Max_parallel_requests": "..."},
   "tts_seconds": 95.0,
   "tts_failed": 0,
   "tts_voices": {"1": "Kavya", "2": "Amit"},

@@ -238,7 +238,7 @@ def _mix_and_mux(jdir: Path, out_dir: Path, track, video_path: Path | None, ffmp
 
 
 # Fitting strategies of the studio flow's speed-up-only dub (build_speed_dub)
-MAX_SPEED = 1.65  # every strategy: no unit is sped up beyond this; what still doesn't fit runs past its slot
+MAX_SPEED = 1.58  # every strategy: no unit is sped up beyond this; what still doesn't fit runs past its slot
 MERGE_GAP = 0.8  # merged: same-speaker neighbours less than this far apart form one block
 BAND = 0.2  # banded: every unit's speed is at least the fastest unit's speed minus this
 STRETCH_PAUSE = 0.5  # banded: pauses inside a sped-up clip at least this long are stretched ...
