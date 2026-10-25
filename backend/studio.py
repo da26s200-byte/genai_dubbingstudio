@@ -24,11 +24,12 @@ from fastapi import APIRouter, Body, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 
 try:
-    from . import asr, diarization, dubbing, review, translate, tts, youtube
+    from . import asr, diarization, dubbing, gender, review, translate, tts, youtube
 except ImportError:
     import asr
     import diarization
     import dubbing
+    import gender
     import review
     import translate
     import tts
@@ -197,13 +198,24 @@ def _unstale(info: dict, *names: str):
     info["stale"] = sorted(set(info.get("stale", [])) - set(names))
 
 
-def _speakers(chunks: list[dict]) -> list[dict]:
+def _speakers(chunks: list[dict], genders: dict) -> list[dict]:
+    """Per speaker: segment count, seconds of speech and the detected gender ("female", "male", "unknown";
+    None for runs from before gender detection)."""
     out: dict[int, dict] = {}
     for c in chunks:
         s = out.setdefault(c["speaker"], {"speaker": c["speaker"], "segments": 0, "seconds": 0.0})
         s["segments"] += 1
         s["seconds"] += c["end"] - c["start"]
-    return [{**s, "seconds": round(s["seconds"], 1)} for s in sorted(out.values(), key=lambda s: s["speaker"])]
+    return [
+        {
+            **s,
+            "seconds": round(s["seconds"], 1),
+            "gender": genders.get(s["speaker"], {}).get("gender"),
+            "gender_confidence": genders.get(s["speaker"], {}).get("confidence"),
+            "gender_manual": bool(genders.get(s["speaker"], {}).get("manual")),
+        }
+        for s in sorted(out.values(), key=lambda s: s["speaker"])
+    ]
 
 
 def _asr_done(chunks: list[dict]) -> int:
@@ -237,11 +249,12 @@ def _tts_done(chunks: list[dict]) -> int:
     return sum(1 for c in chunks if c.get("translation") and (c.get("tts_file") or c.get("tts_error")))
 
 
-def _voices(info: dict, chunks: list[dict]) -> dict:
-    """A voice per speaker, as {"1": voice}: the last dub's voices, the others assigned automatically."""
+def _voices(jdir: Path, info: dict, chunks: list[dict]) -> dict:
+    """A voice per speaker, as {"1": voice}: the last dub's voices, the others assigned automatically by the
+    detected gender (None where the gender is unknown: the user picks)."""
     speakers = sorted({c["speaker"] for c in chunks})
     chosen = {int(s): v for s, v in (info.get("voices") or {}).items()}
-    return {str(s): v for s, v in tts.assign_voices(speakers, info.get("target_language"), chosen).items()}
+    return tts.suggest_voices(jdir, speakers, info.get("target_language"), chosen)
 
 
 def _record(run_id: str, info: dict, chunks: list[dict]) -> dict:
@@ -263,7 +276,7 @@ def _record(run_id: str, info: dict, chunks: list[dict]) -> dict:
         "translation_failed": info.get("translation_failed"),
         "num_speakers": info.get("num_speakers"),
         "input_url": f"/download/{run_id}/input",
-        "speakers": _speakers(chunks),
+        "speakers": _speakers(chunks, gender.load_details(_run_dir(run_id))),
         "segments": _segments(chunks),
         "asr_done": _asr_done(chunks),
         "asr_total": len(chunks),
@@ -274,7 +287,7 @@ def _record(run_id: str, info: dict, chunks: list[dict]) -> dict:
         "review_prompt_custom": bool(info.get("review_prompt")),
         "review_done": _review_done(chunks),
         "review_total": _review_total(chunks),
-        "voices": _voices(info, chunks) if info.get("target_language") else {},
+        "voices": _voices(_run_dir(run_id), info, chunks) if info.get("target_language") else {},
         "tts_failed": info.get("tts_failed"),
         "tts_style": info.get("tts_style"),
         "tts_done": _tts_done(chunks),
@@ -595,6 +608,35 @@ def choose_translation(run_id: str, seg_id: int, body: dict = Body(default={})):
         review.set_translation(c, c["translation_original"] if use == "original" else r["reviewed"])
         (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
     _set(run_id, segments=_segments(chunks))
+    return runs[run_id]
+
+
+@router.post("/runs/{run_id}/speakers/{speaker}/gender")
+def set_speaker_gender(run_id: str, speaker: int, body: dict = Body(default={})):
+    """Corrects a speaker's gender: body {"gender": "female" | "male" | "unknown"}. Saved in diarization.json
+    (marked `manual`), so the suggested voices and the next dub follow it; a dubbed run keeps its dub until it
+    is dubbed again. "unknown" means the user has to pick that speaker's voice."""
+    gender_value = body.get("gender")
+    if gender_value not in ("female", "male", "unknown"):
+        raise HTTPException(status_code=400, detail='gender must be "female", "male" or "unknown"')
+    jdir, info, chunks = _load(run_id)
+    if info.get("legacy"):
+        raise HTTPException(status_code=403, detail="earlier jobs are read-only in the studio")
+    if speaker not in {c["speaker"] for c in chunks}:
+        raise HTTPException(status_code=404, detail="no speaker with this number")
+    with _lock:  # held throughout, so no step can start meanwhile
+        if runs.get(run_id, {}).get("status") in RUNNING:
+            raise HTTPException(status_code=409, detail="a step is already running for this run")
+        path = jdir / "diarization.json"
+        data = json.loads(path.read_text())
+        entry = data.setdefault("genders", {}).setdefault(str(speaker), {"confidence": None, "seconds": 0})
+        entry.update(gender=gender_value, manual=True)
+        path.write_text(json.dumps(data, indent=2))
+    fields = {"speakers": _speakers(chunks, gender.load_details(jdir))}
+    if info.get("target_language"):
+        kept = {k: v for k, v in (info.get("voices") or {}).items() if k != str(speaker)}  # re-suggested
+        fields["voices"] = _voices(jdir, {**info, "voices": kept}, chunks)
+    _set(run_id, **fields)
     return runs[run_id]
 
 

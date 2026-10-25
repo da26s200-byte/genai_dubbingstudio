@@ -13,8 +13,8 @@ _Last updated: 2026-10-21 (v4: global split into the fewest chunks, runs break a
 
 ### Input: cleaned diarization turns
 Produced by `diarize_vocals` before chunking:
-1. **Flatten** pyannote output to one speaker per moment. A partial overlap is cut at its midpoint, and a segment fully inside the previous one is dropped.
-2. **Drop silent turns:** a segment with fewer than 20 % (`MIN_VOICED`) of its frames above the silence threshold is dropped. These are bleed in the vocals stem that pyannote's level normalisation makes look like speech. Added 2026-10-21.
+1. **Flatten** diarizer output to one speaker per moment. A partial overlap is cut at its midpoint, and a segment fully inside the previous one is dropped.
+2. **Drop silent turns:** a segment with fewer than 20 % (`MIN_VOICED`) of its frames above the silence threshold is dropped. These are bleed in the vocals stem that the diarizer's level normalisation can make look like speech. Added 2026-10-21.
 3. **Clean:**
    - drop segments shorter than 0.3 s (`MIN_SEG`);
    - drop a segment shorter than 0.5 s (`INTERJECTION`) when both neighbours belong to the same other speaker. It is treated as a pause in that speaker's turn.
@@ -48,7 +48,7 @@ v4 picks all cuts of a run at once: the **fewest chunks** that fit `MAX_CHUNK`, 
 ### Constants
 | Constant | Value | Meaning |
 |---|---|---|
-| `LONG_PAUSE` | 4.0 s | A same-speaker gap between pyannote turns at least this long ends a run. Shorter gaps can end up inside a chunk, and the silence is billed |
+| `LONG_PAUSE` | 4.0 s | A same-speaker gap between diarization turns at least this long ends a run. Shorter gaps can end up inside a chunk, and the silence is billed |
 | `MAX_CHUNK` | 19.7 s | `MAX_AUDIO − 2 × PAD`. Runs longer than this are split. No chunk's speech span exceeds it |
 | `MIN_PAUSE` | 0.5 s | Silent stretches at least this long are recorded as pauses, and are cut options |
 | `SILENCE_DB` | -30 dB | Frames this far below the **whole file's** 95th-percentile level are silent |

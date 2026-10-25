@@ -7,7 +7,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
-PIPELINE_NAME = "pyannote/speaker-diarization-3.1"
+MODEL_NAME = "nvidia/Nemotron-3-Diarization"
+THRESHOLD = 0.5  # speaker probability above which a 10 ms frame counts as that speaker talking
 FRAME_S = 0.02
 
 # Cleanup / chunking thresholds (seconds)
@@ -23,28 +24,34 @@ SILENCE_DB = -30.0  # frames this far below the file's 95th-percentile level are
 SUSTAIN = 0.2  # window for the lowest-sustained-energy fallback
 FALLBACK_WINDOW = 6.0  # no usable pause: cut at the quietest point in the last this-many seconds
 
-_pipeline = None
+_model = None
 
 
-def get_pipeline():
-    global _pipeline
-    if _pipeline is None:
-        from pyannote.audio import Pipeline
+def get_model():
+    """(processor, model); loaded on first use and reused. Needs a `transformers` with Nemotron-3-Diarization;
+    the weights come from the Hugging Face cache (HF_TOKEN is picked up from the environment if the repo needs it).
+    bf16 on GPU, float32 on CPU."""
+    global _model
+    if _model is None:
+        from transformers import AutoModelForAudioFrameClassification, AutoProcessor
 
-        token = os.environ.get("HF_TOKEN")
-        if not token:
-            raise RuntimeError("HF_TOKEN is not set")
-        try:
-            pipe = Pipeline.from_pretrained(PIPELINE_NAME, token=token)
-        except TypeError:
-            pipe = Pipeline.from_pretrained(PIPELINE_NAME, use_auth_token=token)
-        if pipe is None:
-            raise RuntimeError(
-                f"could not load {PIPELINE_NAME}; check HF_TOKEN and that the model terms are accepted"
-            )
-        pipe.to(torch.device("cuda" if torch.cuda.is_available() else "cpu"))
-        _pipeline = pipe
-    return _pipeline
+        cuda = torch.cuda.is_available()
+        processor = AutoProcessor.from_pretrained(MODEL_NAME)
+        model = AutoModelForAudioFrameClassification.from_pretrained(
+            MODEL_NAME, dtype=torch.bfloat16 if cuda else torch.float32
+        )
+        _model = (processor, model.to(torch.device("cuda" if cuda else "cpu")).eval())
+    return _model
+
+
+def _run_model(data, sr):
+    """Raw (speaker, start, end) segments; speakers are 0..7 in order of arrival, overlapping speech overlaps."""
+    processor, model = get_model()
+    inputs = processor(data, sampling_rate=sr).to(model.device, dtype=model.dtype)
+    with torch.inference_mode():  # offline mode: the model cuts the file into its own streaming chunks
+        logits = model(**inputs).logits
+    segments = processor.extract_speaker_dict(logits.float(), inputs["attention_mask"], threshold=THRESHOLD)[0]
+    return [(seg["Speaker"], seg["Start"], seg["End"]) for seg in segments]
 
 
 def diarize_vocals(jdir: Path, vocals_path: Path, ffmpeg_bin: str):
@@ -56,14 +63,10 @@ def diarize_vocals(jdir: Path, vocals_path: Path, ffmpeg_bin: str):
         capture_output=True,
     )
 
-    # preloaded in memory: pyannote's built-in file decoding needs torchcodec
     data, sr = _read_wav(wav16)
-    waveform = torch.from_numpy(data).unsqueeze(0)
-    out = get_pipeline()({"waveform": waveform, "sample_rate": sr})
-    annotation = getattr(out, "speaker_diarization", out)
-    raw = [(label, seg.start, seg.end) for seg, _, label in annotation.itertracks(yield_label=True)]
+    raw = _run_model(data, sr)
 
-    # pyannote normalises each window's level, so faint music bleed in the vocals stem can pass as speech
+    # the model sees normalised features, so faint music bleed in the vocals stem can pass as speech
     flat = _flatten(raw)
     voiced = _drop_silent(flat, _load_envelope(wav16)[0])
     turns = _relabel(_clean(voiced))
@@ -73,6 +76,15 @@ def diarize_vocals(jdir: Path, vocals_path: Path, ffmpeg_bin: str):
         "dropped_silent": len(flat) - len(voiced),
         "turns": [{"speaker": s, "start": round(a, 3), "end": round(b, 3)} for s, a, b in turns],
     }
+    try:
+        from . import gender
+    except ImportError:
+        import gender
+    try:  # only the voice suggestion depends on it, so a missing model must not stop the run
+        payload["genders"] = {str(s): g for s, g in gender.classify_speakers(data, sr, turns).items()}
+    except Exception as exc:
+        payload["genders"] = {}
+        payload["gender_error"] = str(exc)
     (jdir / "diarization.json").write_text(json.dumps(payload, indent=2))
     return turns
 

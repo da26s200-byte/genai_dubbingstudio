@@ -7,8 +7,10 @@ from pathlib import Path
 import requests
 
 try:
+    from . import gender
     from .asr import BACKOFF, MAX_WAIT, RETRIES, RETRY_AFTER_MAX, api_key
 except ImportError:
+    import gender
     from asr import BACKOFF, MAX_WAIT, RETRIES, RETRY_AFTER_MAX, api_key
 
 API_URL = "https://api.bodhan.ai/v1/audio/speech"
@@ -79,23 +81,45 @@ def options() -> dict:
     }
 
 
-def assign_voices(speakers, lang, chosen=None):
-    """A voice per speaker. Speakers in `chosen` ({speaker: voice}) keep that voice; the others get distinct
-    voices not already chosen: the target language's voices first (female, male, alternating), then every
-    other voice in table order."""
+def assign_voices(speakers, lang, chosen=None, genders=None):
+    """A voice per speaker. Speakers in `chosen` ({speaker: voice}) keep that voice. Speakers of known gender
+    in `genders` ({speaker: "female" | "male"}) get distinct unused voices of that gender: the target
+    language's first, then other languages'; they're reused only once all of that gender are taken. The others
+    get distinct voices not already taken: the target language's voices first (female, male, alternating),
+    then every other voice in table order."""
     chosen = {s: v for s, v in (chosen or {}).items() if s in speakers and v}
+    genders = genders or {}
     female, male = VOICES.get(lang) or VOICES[FALLBACK_LANG]
+    out, taken = dict(chosen), set(chosen.values())
+    for s in speakers:
+        g = genders.get(s)
+        if s in chosen or g not in ("female", "male"):
+            continue
+        own = female if g == "female" else male
+        k = 0 if g == "female" else 1
+        pool = own + [v for pair in VOICES.values() for v in pair[k] if v not in own]
+        out[s] = next((v for v in pool if v not in taken), pool[len(taken & set(pool)) % len(pool)])
+        taken.add(out[s])
     pool = [v for pair in zip_longest(female, male) for v in pair if v]
     pool += [v for v in ALL_VOICES if v not in pool]
-    free = [v for v in pool if v not in chosen.values()] or pool
-    out, i = {}, 0
+    free = [v for v in pool if v not in taken] or pool
+    i = 0
     for s in speakers:
-        if s in chosen:
-            out[s] = chosen[s]
-        else:
+        if s not in out:
             out[s] = free[i % len(free)]
             i += 1
-    return out
+    return {s: out[s] for s in speakers}
+
+
+def suggest_voices(jdir: Path, speakers, lang, chosen=None) -> dict:
+    """What the UI shows per speaker, as {"1": voice}: `assign_voices` using the run's detected genders, except
+    that a speaker whose gender couldn't be told (and who has no chosen voice) gets None: the user picks."""
+    details = gender.load_details(jdir)
+    voices = assign_voices(speakers, lang, chosen, gender.load(jdir))
+    return {
+        str(s): None if details.get(s, {}).get("gender") == "unknown" and s not in (chosen or {}) else v
+        for s, v in voices.items()
+    }
 
 
 def synthesize_chunks(
@@ -117,7 +141,7 @@ def synthesize_chunks(
     out_dir = jdir / "tts"
     out_dir.mkdir(exist_ok=True)
 
-    voices = assign_voices(sorted({c["speaker"] for c in chunks}), lang, voices)
+    voices = assign_voices(sorted({c["speaker"] for c in chunks}), lang, voices, gender.load(jdir))
     instructions = json.dumps({"lang": lang, **({"style": style} if style else {})})
 
     for c in chunks:

@@ -235,21 +235,15 @@
   .tl-head h3 { margin: 0; font-size: 0.95rem; }
   .tl-head span { color: var(--muted); font-size: 0.8rem; font-variant-numeric: tabular-nums; }
   .lanes { position: relative; display: grid; gap: 6px; }
-  .lane { display: grid; grid-template-columns: 84px minmax(0, 1fr); align-items: center; gap: 10px; }
+  .lane { display: grid; grid-template-columns: 188px minmax(0, 1fr); align-items: center; gap: 10px; }
   .lane-label { font-size: 0.8rem; font-weight: 600; display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .lane-label select { font-size: 0.78rem; padding: 1px 4px; font-weight: 400; }
   .lane-label i { width: 9px; height: 9px; border-radius: 3px; background: var(--c); }
   .lane-track { position: relative; height: 22px; background: var(--surface-2); border-radius: 6px; cursor: pointer; overflow: hidden; }
   .lane-seg { position: absolute; top: 3px; bottom: 3px; border-radius: 4px; background: var(--c); opacity: 0.75; min-width: 2px; }
   .lane-seg:hover, .lane-seg.active { opacity: 1; box-shadow: 0 0 0 2px var(--surface), 0 0 0 3px var(--c); }
   .playhead { position: absolute; top: -4px; bottom: -4px; width: 2px; background: var(--text); border-radius: 2px; pointer-events: none; }
-  .playhead-wrap { position: absolute; top: 0; bottom: 0; left: 94px; right: 0; pointer-events: none; }
-  .legend { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
-  .legend .chip {
-    display: inline-flex; align-items: center; gap: 7px; padding: 5px 10px; border-radius: 999px;
-    background: var(--surface-2); font-size: 0.8rem; color: var(--muted);
-  }
-  .legend .chip b { color: var(--text); font-weight: 600; }
-  .legend .chip i { width: 9px; height: 9px; border-radius: 50%; background: var(--c); }
+  .playhead-wrap { position: absolute; top: 0; bottom: 0; left: 198px; right: 0; pointer-events: none; }
 
   .panel { display: flex; flex-direction: column; }
   .panel-head { padding: 16px 18px 12px; border-bottom: 1px solid var(--border); display: grid; gap: 12px; }
@@ -483,7 +477,6 @@
             <div class="card timeline" id="timelineCard" hidden>
               <div class="tl-head"><h3>Speakers</h3><span id="tlTime"></span></div>
               <div class="lanes" id="lanes"></div>
-              <div class="legend" id="legend"></div>
             </div>
           </div>
 
@@ -1322,6 +1315,13 @@ function renderAction(rec) {
     const btn = $('dubBtn');
     btn.textContent = rec.status === 'error' && !lipFailed ? 'Retry dub' : rec.stage === 'dubbed' ? 'Dub again' : `Dub · ${rec.target_language_name}`;
     btn.addEventListener('click', () => startDub(btn));
+    const picks = [...document.querySelectorAll('#voicePicker select')];
+    const needPick = () => {  // every speaker needs a voice before dubbing
+      btn.disabled = picks.some(sel => !sel.value);
+      btn.title = btn.disabled ? 'Pick a voice for every speaker' : '';
+    };
+    needPick();
+    for (const sel of picks) sel.addEventListener('change', needPick);
     addRedo(box, rec);
     if (rec.status === 'error' && !lipFailed) addError(box, rec.error);
     return;
@@ -1471,6 +1471,10 @@ function renderVoicePicker(el, rec) {
     row.style.setProperty('--c', color(sp.speaker));
     row.innerHTML = '<i></i>';
     row.append(`Speaker ${sp.speaker}`);
+    if (sp.gender === 'female' || sp.gender === 'male') {
+      const pct = sp.gender_manual || sp.gender_confidence == null ? '' : ` (${Math.round(sp.gender_confidence * 100)}%)`;
+      row.append(` · ${sp.gender}${pct}`);
+    }
     const sel = document.createElement('select');
     sel.dataset.speaker = sp.speaker;
     for (const lang of langs) {
@@ -1483,6 +1487,13 @@ function renderVoicePicker(el, rec) {
     }
     const voice = (rec.voices || {})[String(sp.speaker)];
     if (voice) sel.value = voice;
+    else {  // gender couldn't be told: no voice is suggested, the user has to pick one
+      const none = new Option('Choose a voice…', '');
+      none.disabled = true;
+      sel.insertBefore(none, sel.firstChild);
+      sel.value = '';
+      row.append(' (gender unknown)');
+    }
     row.appendChild(sel);
     el.appendChild(row);
   }
@@ -1878,6 +1889,11 @@ function fillDub(row, s, rec, state) {
       if (s.dub.stretched > 0) el.append(`pauses +${s.dub.stretched.toFixed(2)} s`);
       if (s.dub.end_gap > 0.05) el.append(`ends ${s.dub.end_gap.toFixed(2)} s early`);
     }
+    if (s.dub && s.dub.matched_pauses != null) {  // cadence: pauses aligned to the speaker's, TTS edges trimmed
+      if (s.dub.matched_pauses > 0) el.append(`${s.dub.matched_pauses} pause(s) aligned`);
+      if (s.dub.compressed > 0.05) el.append(`pauses −${s.dub.compressed.toFixed(2)} s`);
+      if (s.dub.trimmed > 0.05) el.append(`trimmed ${s.dub.trimmed.toFixed(2)} s`);
+    }
     const tts = (s.dub && s.dub.tts_duration) ?? s.tts_duration;  // earlier jobs' dubs have another format
     if (tts != null) el.append(`TTS ${tts.toFixed(1)} s → slot ${(s.end - s.start).toFixed(1)} s`);
   }
@@ -1969,7 +1985,8 @@ function timelineDuration() {
 function renderTimeline(rec) {
   const dur = timelineDuration();
   const lanes = $('lanes');
-  const key = `${rec.run_id}|${rec.segments.length}|${dur.toFixed(2)}`;
+  const genders = rec.speakers.map(sp => `${sp.gender}${sp.gender_manual}`).join();
+  const key = `${rec.run_id}|${rec.segments.length}|${dur.toFixed(2)}|${genders}|${rec.legacy || RUNNING.includes(rec.status)}`;
   if (lanes.dataset.key !== key && dur > 0) {
     lanes.dataset.key = key;
     lanes.innerHTML = '';
@@ -1978,6 +1995,8 @@ function renderTimeline(rec) {
       lane.className = 'lane';
       lane.style.setProperty('--c', color(sp.speaker));
       lane.innerHTML = `<div class="lane-label"><i></i>Speaker ${sp.speaker}</div><div class="lane-track"></div>`;
+      const gsel = genderSelect(rec, sp);
+      if (gsel) lane.querySelector('.lane-label').append(gsel);
       const track = lane.querySelector('.lane-track');
       for (const s of rec.segments.filter(s => s.speaker === sp.speaker)) {
         const seg = document.createElement('div');
@@ -1998,17 +2017,41 @@ function renderTimeline(rec) {
     wrap.className = 'playhead-wrap';
     wrap.innerHTML = '<div class="playhead" id="playhead"></div>';
     lanes.appendChild(wrap);
-
-    $('legend').innerHTML = '';
-    for (const sp of rec.speakers) {
-      const chip = document.createElement('span');
-      chip.className = 'chip';
-      chip.style.setProperty('--c', color(sp.speaker));
-      chip.innerHTML = `<i></i><b>Speaker ${sp.speaker}</b> ${sp.segments} segments · ${fmt(sp.seconds)}`;
-      $('legend').appendChild(chip);
-    }
   }
   syncPlayhead();
+}
+
+// A speaker's gender selector, shown in the lane label: preset from the detection ("unknown" means the voice has
+// to be picked later); null for an earlier job, from before gender detection.
+function genderSelect(rec, sp) {
+  if (!sp.gender) return null;
+  const sel = document.createElement('select');
+  sel.title = sp.gender_manual ? 'Gender, set by you' : sp.gender_confidence != null ? `Gender, detected (${Math.round(sp.gender_confidence * 100)}% sure)` : 'Gender';
+  for (const g of ['female', 'male', 'unknown']) sel.add(new Option(g, g));
+  sel.value = sp.gender;
+  sel.disabled = rec.legacy || RUNNING.includes(rec.status);
+  sel.addEventListener('change', () => setGender(sp.speaker, sel));
+  return sel;
+}
+
+async function setGender(speaker, sel) {
+  if (!current) return;
+  const before = sel.dataset.prev || (current.speakers.find(sp => sp.speaker === speaker) || {}).gender;
+  sel.disabled = true;
+  try {
+    const res = await fetch(`/v2/runs/${current.run_id}/speakers/${speaker}/gender`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ gender: sel.value }),
+    });
+    const rec = await readJson(res);
+    if (!res.ok) throw new Error(rec.detail || res.statusText);
+    showRecord(rec);
+  } catch (err) {
+    toast('Could not change the gender: ' + err.message);
+    sel.value = before;
+    sel.disabled = false;
+  }
 }
 
 function syncPlayhead() {
@@ -2016,6 +2059,7 @@ function syncPlayhead() {
   const t = runVideo.currentTime || 0;
   const head = $('playhead');
   if (head && dur > 0) head.style.left = `${Math.min(t / dur, 1) * 100}%`;
+  if (head) head.style.visibility = t > 0 ? 'visible' : 'hidden';  // no line at 0:00
   $('tlTime').textContent = `${fmt(t)} / ${fmt(dur)}`;
 
   if (!current || !current.stage) return;

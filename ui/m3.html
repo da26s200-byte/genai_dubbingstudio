@@ -511,21 +511,15 @@
   .tl-head h3 { margin: 0; font-size: 1.1rem; font-weight: 700; }
   .tl-head span { color: var(--md-on-surface-variant); font-size: 0.82rem; font-variant-numeric: tabular-nums; }
   .lanes { position: relative; display: grid; gap: 8px; }
-  .lane { display: grid; grid-template-columns: 84px minmax(0, 1fr); align-items: center; gap: 10px; }
+  .lane { display: grid; grid-template-columns: 188px minmax(0, 1fr); align-items: center; gap: 10px; }
   .lane-label { font-size: 0.8rem; font-weight: 700; display: flex; align-items: center; gap: 7px; white-space: nowrap; }
+  .lane-label select { font: inherit; font-size: 0.78rem; font-weight: 500; padding: 2px 4px; border-radius: 8px; }
   .lane-label i { width: 12px; height: 12px; border-radius: 4px; background: var(--c); transform: rotate(45deg); }
   .lane-track { position: relative; height: 28px; background: var(--md-surface-container-highest); border-radius: var(--shape-full); cursor: pointer; overflow: hidden; }
   .lane-seg { position: absolute; top: 4px; bottom: 4px; border-radius: var(--shape-full); background: var(--c); opacity: 0.8; min-width: 3px; transition: opacity 0.2s, transform 0.3s var(--spring); }
   .lane-seg:hover, .lane-seg.active { opacity: 1; transform: scaleY(1.25); }
   .playhead { position: absolute; top: -5px; bottom: -5px; width: 3px; background: var(--md-on-surface); border-radius: 3px; pointer-events: none; }
-  .playhead-wrap { position: absolute; top: 0; bottom: 0; left: 94px; right: 0; pointer-events: none; }
-  .legend { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
-  .legend .chip {
-    display: inline-flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px; border-radius: var(--shape-s);
-    background: var(--md-surface-container-highest); font-size: 0.8rem; color: var(--md-on-surface-variant);
-  }
-  .legend .chip b { color: var(--md-on-surface); font-weight: 700; }
-  .legend .chip i { width: 10px; height: 10px; border-radius: 50%; background: var(--c); }
+  .playhead-wrap { position: absolute; top: 0; bottom: 0; left: 198px; right: 0; pointer-events: none; }
 
   .panel { display: flex; flex-direction: column; }
   .panel-head { padding: 20px 20px 14px; display: grid; gap: 14px; }
@@ -820,7 +814,6 @@
             <div class="card timeline" id="timelineCard" hidden>
               <div class="tl-head"><h3>Speakers</h3><span id="tlTime"></span></div>
               <div class="lanes" id="lanes"></div>
-              <div class="legend" id="legend"></div>
             </div>
           </div>
 
@@ -1685,6 +1678,13 @@ function renderAction(rec) {
     const btn = $('dubBtn');
     btn.textContent = rec.status === 'error' && !lipFailed ? 'Retry dub' : rec.stage === 'dubbed' ? 'Dub again' : `Dub · ${rec.target_language_name}`;
     btn.addEventListener('click', () => startDub(btn));
+    const picks = [...document.querySelectorAll('#voicePicker select')];
+    const needPick = () => {  // every speaker needs a voice before dubbing
+      btn.disabled = picks.some(sel => !sel.value);
+      btn.title = btn.disabled ? 'Pick a voice for every speaker' : '';
+    };
+    needPick();
+    for (const sel of picks) sel.addEventListener('change', needPick);
     addRedo(box, rec);
     if (rec.status === 'error' && !lipFailed) addError(box, rec.error);
     return;
@@ -1834,6 +1834,10 @@ function renderVoicePicker(el, rec) {
     row.style.setProperty('--c', color(sp.speaker));
     row.innerHTML = '<i></i>';
     row.append(`Speaker ${sp.speaker}`);
+    if (sp.gender === 'female' || sp.gender === 'male') {
+      const pct = sp.gender_manual || sp.gender_confidence == null ? '' : ` (${Math.round(sp.gender_confidence * 100)}%)`;
+      row.append(` · ${sp.gender}${pct}`);
+    }
     const sel = document.createElement('select');
     sel.dataset.speaker = sp.speaker;
     for (const lang of langs) {
@@ -1846,6 +1850,13 @@ function renderVoicePicker(el, rec) {
     }
     const voice = (rec.voices || {})[String(sp.speaker)];
     if (voice) sel.value = voice;
+    else {  // gender couldn't be told: no voice is suggested, the user has to pick one
+      const none = new Option('Choose a voice…', '');
+      none.disabled = true;
+      sel.insertBefore(none, sel.firstChild);
+      sel.value = '';
+      row.append(' (gender unknown)');
+    }
     row.appendChild(sel);
     el.appendChild(row);
   }
@@ -2241,6 +2252,11 @@ function fillDub(row, s, rec, state) {
       if (s.dub.stretched > 0) el.append(`pauses +${s.dub.stretched.toFixed(2)} s`);
       if (s.dub.end_gap > 0.05) el.append(`ends ${s.dub.end_gap.toFixed(2)} s early`);
     }
+    if (s.dub && s.dub.matched_pauses != null) {  // cadence: pauses aligned to the speaker's, TTS edges trimmed
+      if (s.dub.matched_pauses > 0) el.append(`${s.dub.matched_pauses} pause(s) aligned`);
+      if (s.dub.compressed > 0.05) el.append(`pauses −${s.dub.compressed.toFixed(2)} s`);
+      if (s.dub.trimmed > 0.05) el.append(`trimmed ${s.dub.trimmed.toFixed(2)} s`);
+    }
     const tts = (s.dub && s.dub.tts_duration) ?? s.tts_duration;  // earlier jobs' dubs have another format
     if (tts != null) el.append(`TTS ${tts.toFixed(1)} s → slot ${(s.end - s.start).toFixed(1)} s`);
   }
@@ -2332,7 +2348,8 @@ function timelineDuration() {
 function renderTimeline(rec) {
   const dur = timelineDuration();
   const lanes = $('lanes');
-  const key = `${rec.run_id}|${rec.segments.length}|${dur.toFixed(2)}`;
+  const genders = rec.speakers.map(sp => `${sp.gender}${sp.gender_manual}`).join();
+  const key = `${rec.run_id}|${rec.segments.length}|${dur.toFixed(2)}|${genders}|${rec.legacy || RUNNING.includes(rec.status)}`;
   if (lanes.dataset.key !== key && dur > 0) {
     lanes.dataset.key = key;
     lanes.innerHTML = '';
@@ -2341,6 +2358,8 @@ function renderTimeline(rec) {
       lane.className = 'lane';
       lane.style.setProperty('--c', color(sp.speaker));
       lane.innerHTML = `<div class="lane-label"><i></i>Speaker ${sp.speaker}</div><div class="lane-track"></div>`;
+      const gsel = genderSelect(rec, sp);
+      if (gsel) lane.querySelector('.lane-label').append(gsel);
       const track = lane.querySelector('.lane-track');
       for (const s of rec.segments.filter(s => s.speaker === sp.speaker)) {
         const seg = document.createElement('div');
@@ -2361,17 +2380,41 @@ function renderTimeline(rec) {
     wrap.className = 'playhead-wrap';
     wrap.innerHTML = '<div class="playhead" id="playhead"></div>';
     lanes.appendChild(wrap);
-
-    $('legend').innerHTML = '';
-    for (const sp of rec.speakers) {
-      const chip = document.createElement('span');
-      chip.className = 'chip';
-      chip.style.setProperty('--c', color(sp.speaker));
-      chip.innerHTML = `<i></i><b>Speaker ${sp.speaker}</b> ${sp.segments} segments · ${fmt(sp.seconds)}`;
-      $('legend').appendChild(chip);
-    }
   }
   syncPlayhead();
+}
+
+// A speaker's gender selector, shown in the lane label: preset from the detection ("unknown" means the voice has
+// to be picked later); null for an earlier job, from before gender detection.
+function genderSelect(rec, sp) {
+  if (!sp.gender) return null;
+  const sel = document.createElement('select');
+  sel.title = sp.gender_manual ? 'Gender, set by you' : sp.gender_confidence != null ? `Gender, detected (${Math.round(sp.gender_confidence * 100)}% sure)` : 'Gender';
+  for (const g of ['female', 'male', 'unknown']) sel.add(new Option(g, g));
+  sel.value = sp.gender;
+  sel.disabled = rec.legacy || RUNNING.includes(rec.status);
+  sel.addEventListener('change', () => setGender(sp.speaker, sel));
+  return sel;
+}
+
+async function setGender(speaker, sel) {
+  if (!current) return;
+  const before = sel.dataset.prev || (current.speakers.find(sp => sp.speaker === speaker) || {}).gender;
+  sel.disabled = true;
+  try {
+    const res = await fetch(`/v2/runs/${current.run_id}/speakers/${speaker}/gender`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ gender: sel.value }),
+    });
+    const rec = await readJson(res);
+    if (!res.ok) throw new Error(rec.detail || res.statusText);
+    showRecord(rec);
+  } catch (err) {
+    toast('Could not change the gender: ' + err.message);
+    sel.value = before;
+    sel.disabled = false;
+  }
 }
 
 function syncPlayhead() {
@@ -2379,6 +2422,7 @@ function syncPlayhead() {
   const t = runVideo.currentTime || 0;
   const head = $('playhead');
   if (head && dur > 0) head.style.left = `${Math.min(t / dur, 1) * 100}%`;
+  if (head) head.style.visibility = t > 0 ? 'visible' : 'hidden';  // no line at 0:00
   $('tlTime').textContent = `${fmt(t)} / ${fmt(dur)}`;
 
   if (!current || !current.stage) return;

@@ -13,7 +13,7 @@ A FastAPI backend ([backend/main.py](backend/main.py), [backend/diarization.py](
 0. optionally cuts out the portion the user picked (everything below then works on that portion only),
 1. extracts its audio,
 2. separates it with Demucs into **vocals** and **bg_noise** (all non-vocal stems summed),
-3. diarizes the vocals with pyannote (who speaks when),
+3. diarizes the vocals with NVIDIA Nemotron-3-Diarization (who speaks when),
 4. detects every pause in the vocals and records them, then cuts the turns into **ASR chunks**: single-speaker, at most 20 s each including padding, cut at pauses,
 5. transcribes each chunk with the hosted **Bodhan Indic-Transcribe** API, in the language the user picked,
 6. translates the transcripts with the hosted **Bodhan translate** API into the target language the user picked, several chunks per request,
@@ -34,7 +34,7 @@ upload ─► (ffmpeg trim to [start, end], re-encoded) ─► input.mp4
 video ─► ffmpeg ─► audio.wav ─► Demucs htdemucs ─┬─► vocals.wav ─► ffmpeg 16k mono ─► vocals_16k.wav
  (input.*)       44.1k stereo    (4 stems)       │                                        │
                                                  └─► bg_noise.wav (drums+bass+other)      ▼
-                                                                              pyannote 3.1 diarization
+                                                                              Nemotron-3-Diarization
                                                                                           │
                                                        flatten ─► clean ─► relabel ─► diarization.json
                                                                                           │
@@ -69,13 +69,14 @@ video ─► ffmpeg ─► audio.wav ─► Demucs htdemucs ─┬─► vocals.
 |---|---|
 | Storage root | `storage/` at the project root, created if it doesn't exist |
 | ffmpeg | Binary that ships with `imageio_ffmpeg` (`get_ffmpeg_exe()`), so no system ffmpeg is needed |
-| Device | `cuda` if available, otherwise `cpu` (Demucs and pyannote both use it) |
+| Device | `cuda` if available, otherwise `cpu` (Demucs and the diarizer both use it) |
 | CORS | Fully open (`*` for origins, methods and headers) |
 | Job registry | In-memory dict `jobs: {job_id: {...}}`, lost on restart. Records are replaced, never changed in place (`_update`), so `/status` can serialise one while a step's thread moves on. A job saved to disk is put back in memory when it's loaded or continued (`_load_job`) |
 | Background steps | Each step runs in a daemon thread (`_start`). A job whose status is a running one (`RUNNING`) can't start another step: 409. An exception sets status `error` with `error`, and the record keeps everything else, including `stage` |
 | Separator | `demucs.api.Separator(model="htdemucs")`, loaded **at server start** in a background thread and reused. The thread also runs it once on 8 s of noise (one full window), so model load and first-use GPU setup are done before the first video. A request that arrives during the warm-up waits for it (`_separator_lock`). If the warm-up fails, it's logged and the first request loads the model as before |
-| Matmul precision | `torch.set_float32_matmul_precision("high")` is set at import: float32 matrix multiplies use TF32 on GPUs that support it (Demucs' transformer, pyannote). Convolutions already did |
-| Diarizer | `pyannote/speaker-diarization-3.1`, loaded lazily on first use and reused. Needs the `HF_TOKEN` env var and accepted model terms on Hugging Face. pyannote is imported lazily, so the server starts without it |
+| Matmul precision | `torch.set_float32_matmul_precision("high")` is set at import: float32 matrix multiplies use TF32 on GPUs that support it (Demucs' transformer). Convolutions already did |
+| Diarizer | `nvidia/Nemotron-3-Diarization` (100M parameters, up to 8 speakers), loaded lazily on first use and reused, bf16 on GPU and float32 on CPU. Needs a `transformers` release with the model and the weights from Hugging Face (`HF_TOKEN` is read from the environment if the repo asks for it). Imported lazily, so the server starts without it |
+| Gender model | `audeering/wav2vec2-large-robust-24-ft-age-gender` ([backend/gender.py](backend/gender.py)), loaded lazily on first use from `models/wav2vec2-age-gender/` and reused (GPU if available). Needs `transformers` and the downloaded weights; if either is missing, diarization still finishes and every speaker's gender is "unknown" (`gender_error` in `diarization.json`) |
 | ASR | Hosted Bodhan API ([backend/asr.py](backend/asr.py)), model `indic-transcribe` |
 | Translation | Hosted Bodhan API ([backend/translate.py](backend/translate.py)), `POST https://api.bodhan.ai/v1/chat/completions` with `model=indic-translate`. Uses the same retry settings as ASR |
 | TTS | Hosted Bodhan API ([backend/tts.py](backend/tts.py)), `POST https://api.bodhan.ai/v1/audio/speech` with `model=indic-speak`. Uses the same retry settings as ASR |
@@ -120,13 +121,13 @@ The record's `stage` is the last finished step (`transcribed`, `translated` or `
   ```json
   {"status": "transcribed", "stage": "transcribed", "job_id": "...", "language": "en", "target_language": "hi", "range": null,
    "elapsed_seconds": 12.3, "diarization_seconds": 20.1, "asr_seconds": 25.3, "asr_failed": 0, "num_speakers": 2,
-   "speakers": [{"speaker": 1, "chunks": 9, "seconds": 84.2, "sample_start": 41.2, "sample_end": 58.9, "sample_text": "..."}, ...],
-   "suggested_voices": {"1": "Kavya", "2": "Amit"},
+   "speakers": [{"speaker": 1, "chunks": 9, "seconds": 84.2, "sample_start": 41.2, "sample_end": 58.9, "sample_text": "...", "gender": "female", "gender_confidence": 0.93}, ...],
+   "suggested_voices": {"1": "Kavya", "2": null},
    "input_url": "...", "vocals_url": "...", "bg_noise_url": "...", "diarization_url": "...", "chunks_url": "...", "pauses_url": "...",
    "chunks": [ ... ]}
   ```
-  - **`speakers`:** each speaker's chunk count and seconds of speech, plus their **longest chunk** as a sample to listen to.
-  - **`suggested_voices`:** the automatic assignment (see stage 8), used to pre-fill the dropdowns.
+  - **`speakers`:** each speaker's chunk count and seconds of speech, plus their **longest chunk** as a sample to listen to, and the detected `gender` (`female` / `male` / `unknown`; null for jobs from before gender detection) with its `gender_confidence`.
+  - **`suggested_voices`:** the automatic assignment (see stage 8), used to pre-fill the dropdowns. `null` for a speaker of unknown gender: the user picks.
 - **Loading** (`GET /checkpoint/{job_id}`): rebuilt from `meta.json` and `chunks.json` (`_record`). The status is the stage, `transcribed`, `translated` or `done`; it's `done` when `meta.json` says translated and `dubbed_audio.wav` exists. A translated record adds `translation_seconds`, `translation_failed`, `translation_requests` and `translation_rate_limits`. A done record adds the `dubbed_*_url`s. While a step is running, the in-memory record is returned instead.
 
 ### 1d. Translate (`POST /translate/{job_id}`)
@@ -153,16 +154,22 @@ The record's `stage` is the last finished step (`transcribed`, `translated` or `
 
 ### 4. Diarization (status `diarizing`, `diarize_vocals`)
 1. **Downsample:** `vocals.wav` → `vocals_16k.wav` (mono, 16 kHz, pcm_s16le). This file is reused later for ASR and for the energy-based cut fallback.
-2. **Run pyannote** on `vocals_16k.wav`, with no speaker count given. Output is a list of `(speaker label, start, end)`.
+2. **Run Nemotron-3-Diarization** (`nvidia/Nemotron-3-Diarization`, Hugging Face `transformers`, offline mode: the model cuts the file into its own streaming chunks) on `vocals_16k.wav`, with no speaker count given. A frame counts as a speaker's when its probability is above `THRESHOLD` (0.5); speaker channels (up to 8, ordered by first arrival) become `(speaker, start, end)` segments, which overlap where people talk over each other.
 3. **Flatten** to one label per moment. Sorted by start, a partial overlap is cut at the midpoint of the overlap. A segment fully inside the previous one is dropped.
-4. **Drop silent turns (`_drop_silent`).** A segment is dropped when fewer than **20 %** (`MIN_VOICED`) of its 20 ms frames are above the silence threshold. The threshold is the same one pause detection uses (stage 5: `SILENCE_DB` below the whole file's 95th-percentile envelope). This is needed because pyannote normalises the level of each window it analyses. In a stretch with no real speech, Demucs' faint music bleed in the vocals stem (around −73 dBFS, against −20 dBFS for speech) gets boosted and can be marked as a speaker turn.
+4. **Drop silent turns (`_drop_silent`).** A segment is dropped when fewer than **20 %** (`MIN_VOICED`) of its 20 ms frames are above the silence threshold. The threshold is the same one pause detection uses (stage 5: `SILENCE_DB` below the whole file's 95th-percentile envelope). This is kept because the model works on level-normalised features, so quiet bleed can look like speech. In a stretch with no real speech, Demucs' faint music bleed in the vocals stem (around −73 dBFS, against −20 dBFS for speech) gets boosted and can be marked as a speaker turn.
 5. **Clean:**
    - drop segments shorter than **0.3 s**;
    - drop a segment shorter than **0.5 s** when the segments on both sides belong to the same other speaker. It is treated as a pause in that speaker's turn, and the surrounding speaker keeps the label.
 6. **Relabel** speakers as `1..n` in order of first appearance.
-7. Write `diarization.json` (`dropped_silent` counts the segments removed in step 4):
+7. **Gender per speaker (`gender.classify_speakers`)**, inside the same status. From `vocals_16k.wav` and the cleaned turns:
+   - Per speaker, take their **longest turns first** (turns under 1 s skipped), at most **30 s** (`MAX_SECONDS`) in all, cut into windows of at most **10 s**.
+   - Each window goes through the wav2vec2 age/gender model, which outputs probabilities for female, male and child. The child class is ignored: female vs male is renormalised, then averaged over the windows weighted by length.
+   - The result is `female` / `male` when the winning side reaches **0.65** (`MIN_CONF`) and the speaker has at least **3 s** of usable speech (`MIN_SPEECH`); otherwise `unknown`. Then the user picks the voice.
+   - If the model can't load or run, `genders` is `{}` and `gender_error` holds the message; the run carries on.
+8. Write `diarization.json` (`dropped_silent` counts the segments removed in step 4; `seconds` is the speech the classifier heard):
    ```json
-   {"num_speakers": 2, "dropped_silent": 1, "turns": [{"speaker": 1, "start": 0.52, "end": 7.9}, ...]}
+   {"num_speakers": 2, "dropped_silent": 1, "turns": [{"speaker": 1, "start": 0.52, "end": 7.9}, ...],
+    "genders": {"1": {"gender": "female", "confidence": 0.93, "seconds": 30.0}, "2": {"gender": "unknown", "confidence": 0.58, "seconds": 12.4}}}
    ```
 
 ### 5. Pauses and ASR chunking (status `chunking`, `make_chunks`)
@@ -170,7 +177,7 @@ Turns the cleaned turns into chunks of at most 20 s of audio, padding included. 
 
 | Constant | Value | Meaning |
 |---|---|---|
-| `LONG_PAUSE` | 4.0 s | A same-speaker gap (between pyannote turns) at least this long ends a run. Shorter gaps stay inside the run, so they can be merged into a chunk (the silence is then sent, and billed, as audio) |
+| `LONG_PAUSE` | 4.0 s | A same-speaker gap (between diarization turns) at least this long ends a run. Shorter gaps stay inside the run, so they can be merged into a chunk (the silence is then sent, and billed, as audio) |
 | `MAX_AUDIO` | 20 s | Longest audio sent in one ASR request, padding included. The API docs say 30 s per request, but that isn't reliable; 20 s is the working limit |
 | `MAX_CHUNK` | 19.7 s | `MAX_AUDIO − 2 × PAD`. Runs longer than this are split, and no chunk's speech span exceeds it, so a chunk with its padding is at most 20 s |
 | `MIN_PAUSE` | 0.5 s | Silent stretches at least this long are recorded as pauses |
@@ -191,7 +198,7 @@ Steps, in order:
       "pauses": [{"start": 3.42, "end": 4.6, "duration": 1.18}, ...]}
      ```
    - This includes gaps between speakers and leading/trailing silence, not only pauses inside a turn.
-2. **Runs.** Consecutive same-speaker turns are joined into one span (first start to last end, internal gaps included). A speaker change or a gap of at least `LONG_PAUSE` between pyannote turns starts a new run.
+2. **Runs.** Consecutive same-speaker turns are joined into one span (first start to last end, internal gaps included). A speaker change or a gap of at least `LONG_PAUSE` between diarization turns starts a new run.
 3. **Short runs pass straight through.** A run whose span is at most `MAX_CHUNK` becomes a single chunk.
 4. **Global split (`_split` / `_cut_options`)** for longer runs:
    - **Cut options:** every pause that lies inside the run, weighted by its length. The chunk ends where the pause starts and the next chunk starts where it ends, so the pause belongs to neither chunk.
@@ -279,13 +286,14 @@ Uses `POST https://api.bodhan.ai/v1/audio/speech` with:
 The response is a WAV file (PCM16, 24 kHz, mono).
 
 1. **Voices (`assign_voices`):** each diarized speaker gets one distinct voice for the whole video.
-   - **User's choice:** each speaker the user picked a voice for in step 2 keeps it. Any speaker left out gets a voice automatically, taken from the voices nobody picked. Two speakers may be given the same voice on purpose.
-   - **Before step 2,** the same automatic assignment, with nothing chosen, is returned as `suggested_voices`.
+   - **User's choice:** each speaker the user picked a voice for in step 3 keeps it. Any speaker left out gets a voice automatically, taken from the voices nobody picked. Two speakers may be given the same voice on purpose.
+   - **Before step 2,** the same automatic assignment, with nothing chosen, is returned as `suggested_voices` (`tts.suggest_voices`), except that a speaker whose gender is `unknown` gets `null`: the user has to pick. If the user doesn't, synthesis still gives that speaker an automatic voice (as below).
+   - **By gender (`genders` = the run's `diarization.json`):** a speaker of known gender gets a distinct unused voice of that gender, the target language's own first, then other languages' voices of that gender; a voice is reused only when all of that gender are taken. Speakers of unknown gender, and runs from before gender detection, get the order below from the voices left over.
    - **Re-dubbing:** each chunk's previous `tts_error`, `tts_voice`, `tts_style`, `tts_text` and `tts_duration` are cleared, and `tts_file` set to null, for all chunks before the first request. With `reuse=True` (the studio flow only; this pipeline always redoes everything), a chunk whose clip still exists and was made from the same text with the same voice and style (`tts_text` and `tts_style`, stored per chunk; a clip from before `tts_text` was stored counts as made from the current text) is kept and not requested again. `progress()` is called once then, and again after every chunk with a translation, so the UI can show which segments have speech.
    - **Order:** the target language's own voices come first, alternating female and male. For Hindi that's Kavya → Amit → Suhani.
    - **More speakers than voices:** every other voice is used next, in table order. Any voice can read any language.
    - **English target:** there are no English-recorded voices, so it uses the Hindi pool (`FALLBACK_LANG`).
-   - Speaker gender isn't known from diarization, so the voice's gender may not match the speaker.
+   - A speaker whose gender is unknown (or a run from before gender detection) may get a voice of the other gender.
 2. **Language:** `instructions` = `{"lang": <target_language>}`. No style is sent here, so every voice gives its neutral reading. (`synthesize_chunks` takes an optional `style`, one of `tts.STYLES`, added to `instructions`; only the studio flow passes one.)
 3. **One request per chunk, one at a time:** the input is the chunk's `translation`. Chunks are at most 20 s of source speech, which fits the API's "a sentence or two, about 30 s" guidance. Chunks without a translation are skipped.
 4. **Errors and retries:**
@@ -384,7 +392,7 @@ All fitting settings are in `FitParams` in [backend/dubbing.py](backend/dubbing.
 **7. Timeline and sample rates.**
 - Fitted units are saved to `dub/<id>.wav` (24 kHz mono, named by the unit's **first** chunk id; old files in `dub/` are removed first). Each is placed at the unit's `start − borrowed_before` on a silent 24 kHz track the length of the video.
 - The track is resampled with ffmpeg to **44.1 kHz** and duplicated to **stereo**, which matches `bg_noise.wav`. That's saved as `dubbed_vocals.wav`.
-- **Mix:** `bg_noise.wav` (decoded by ffmpeg to 44.1 kHz stereo) is added. If the mix would clip, the whole mix is scaled down rather than clipped. Saved as `dubbed_audio.wav`.
+- **Mix:** `bg_noise.wav` (decoded by ffmpeg to 44.1 kHz stereo) is added. If the mix would clip, the whole mix is scaled down rather than clipped. Saved as `dubbed_audio.wav`. **Original vocals outside the segments:** `vocals.wav` (44.1 kHz stereo) is also added at `GAP_GAIN` (1.0; 0 turns it off) wherever no segment is, so laughter, cheers and reactions that Demucs put in the vocals stem aren't lost. The mask (`_gap_mask`) is 0 inside every chunk's `cut_start`..`cut_end` widened by `GAP_GUARD` (0.05 s) and 1 elsewhere, faded over `GAP_FADE` (0.05 s). The span counts even where a dub clip ends early, so the original speech never plays in the silence it leaves. Laughter inside a segment's span (one speaker's turns merged across gaps under 4 s) is still lost, and original speech that diarization dropped (turns under 0.3 s, silent turns) can come through. `dubbed_vocals.wav` stays the dub alone.
 
 **8. Video (`dubbed.mp4`).** ffmpeg copies the input video stream unchanged and adds two AAC audio tracks:
 - track 0, titled **Translated**, is the default, so players that play only one track (browsers, most phone players) play the dub;
@@ -529,7 +537,7 @@ storage/<job_id>/
 ├── vocals.wav         # Demucs vocals stem
 ├── bg_noise.wav       # sum of drums + bass + other
 ├── vocals_16k.wav     # vocals, mono 16 kHz (diarization / ASR input)
-├── diarization.json   # cleaned speaker turns
+├── diarization.json   # cleaned speaker turns + detected gender per speaker
 ├── pauses.json        # every pause >= 0.5 s in the vocals, with durations
 ├── chunks.json        # checkpoint: ASR chunks with transcripts (+ translation, TTS and fit fields as later steps run)
 ├── chunks/
@@ -541,7 +549,7 @@ storage/<job_id>/
 ├── dub/
 │   └── 0000.wav ...   # per fitting unit (named by its first chunk), gain-matched and fitted to its span, 24 kHz mono
 ├── dubbed_vocals.wav  # all fitted TTS on the video timeline, 44.1 kHz stereo
-├── dubbed_audio.wav   # dubbed_vocals + bg_noise, 44.1 kHz stereo
+├── dubbed_audio.wav   # dubbed_vocals + bg_noise + the original vocals outside the segments, 44.1 kHz stereo
 ├── dubbed.mp4         # input video + Translated (default) and Original audio tracks
 └── debug/             # only after a debug refit; the run's own files above are untouched
     ├── dub/ ...           # fitted clips from the last refit
@@ -560,7 +568,7 @@ storage/<job_id>/
 - Jobs live only in memory. After a restart `/status` returns 404, but the files remain in `storage/` and `/download` still works.
 - Nothing cleans up `storage/`.
 - Jobs created before the diarization stage have no `vocals_16k.wav`, `diarization.json` or `chunks.json`.
-- If `HF_TOKEN` is missing or the model terms haven't been accepted, `/upload` fails with HTTP 500 after separation has already finished.
+- If the diarization model can't be downloaded (no network, or `HF_TOKEN` missing or terms not accepted when the repo needs them), `/upload` fails with HTTP 500 after separation has already finished.
 - ASR sends the vocals audio to an outside service (Bodhan) and costs money per second of audio. The API's rate limits aren't documented. Requests are sent one at a time because of this, so ASR on a 10-minute video takes roughly 1–2 minutes.
 - Very short chunks (under about 1 s) may come back empty or as junk text.
 - The silence threshold is computed once for the whole file. A much quieter speaker, or audible Demucs bleed in the vocals stem, can hide real pauses. `SILENCE_DB` hasn't been tuned.
@@ -569,7 +577,7 @@ storage/<job_id>/
 - A translation batch can mix speakers. Each line maps back to its own chunk, so subtitles stay per speaker.
 - Translation runs only after ASR finishes and the user presses Translate. Both send one request at a time, so a 10-minute video spends a few minutes in ASR plus translation. Translation progress arrives per batch (up to 30 segments), not per segment.
 - TTS adds one request per chunk, also one at a time, so it's the slowest API stage. Roughly 40–80 requests for a 10-minute video.
-- Voices are assigned by speaker order, not speaker gender.
+- Voices follow each speaker's detected gender, which can be wrong. A speaker of unknown gender (or a job from before gender detection) may get a voice of the other gender if the user doesn't pick one.
 - **The global speed is set by the hardest chunk.** With `speed_quantile = 1.0`, one long translation in a short slot speeds up the whole video. Lowering the quantile (for example to 0.9) lets the outliers get extra per-chunk speed instead.
   - For reference, the earlier per-chunk strategy's first full run (13 chunks, English → Hindi) had raw TTS a median **1.41×** longer than its slot, with speeds from 0.85× to 1.96×.
   - Speech sounds rushed above about 1.4×.

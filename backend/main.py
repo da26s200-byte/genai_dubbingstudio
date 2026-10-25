@@ -22,11 +22,12 @@ from demucs.api import Separator
 from demucs.audio import save_audio
 
 try:
-    from . import asr, diarization, dubbing, studio, translate, tts
+    from . import asr, diarization, dubbing, gender, studio, translate, tts
 except ImportError:
     import asr
     import diarization
     import dubbing
+    import gender
     import studio
     import translate
     import tts
@@ -37,7 +38,7 @@ STORAGE_DIR.mkdir(exist_ok=True)
 FFMPEG_BIN = imageio_ffmpeg.get_ffmpeg_exe()
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
-# TF32 for float32 matrix multiplies (Demucs' transformer, pyannote): faster on Ampere and newer GPUs, with
+# TF32 for float32 matrix multiplies (Demucs' transformer): faster on Ampere and newer GPUs, with
 # a negligible effect on the output. Convolutions already use it by default.
 torch.set_float32_matmul_precision("high")
 
@@ -289,8 +290,10 @@ def _stage(jdir: Path, meta: dict) -> str:
     return "done" if (jdir / "dubbed_audio.wav").exists() else "translated"
 
 
-def _speakers(chunks):
-    """Per speaker: chunk count, seconds of speech, and the longest chunk as a sample to listen to."""
+def _speakers(chunks, genders=None):
+    """Per speaker: chunk count, seconds of speech, the longest chunk as a sample to listen to, and the
+    detected gender ("female", "male", "unknown"; None for jobs from before gender detection)."""
+    genders = genders or {}
     out = {}
     for c in chunks:
         s = out.setdefault(c["speaker"], {"speaker": c["speaker"], "chunks": 0, "seconds": 0.0, "sample": c})
@@ -306,6 +309,8 @@ def _speakers(chunks):
             "sample_start": s["sample"]["start"],
             "sample_end": s["sample"]["end"],
             "sample_text": s["sample"].get("text"),
+            "gender": genders.get(s["speaker"], {}).get("gender"),
+            "gender_confidence": genders.get(s["speaker"], {}).get("confidence"),
         }
         for s in sorted(out.values(), key=lambda s: s["speaker"])
     ]
@@ -332,8 +337,8 @@ def _record(job_id: str, jdir: Path, meta: dict, chunks: list[dict]) -> dict:
         "target_language": meta["target_language"],
         "range": meta.get("range"),
         **meta["source"],
-        "speakers": _speakers(chunks),
-        "suggested_voices": {str(s): v for s, v in tts.assign_voices(speakers, meta["target_language"]).items()},
+        "speakers": _speakers(chunks, gender.load_details(jdir)),
+        "suggested_voices": tts.suggest_voices(jdir, speakers, meta["target_language"]),
         **_urls(job_id),
         "chunks": copy.deepcopy(chunks),
     }
