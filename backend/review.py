@@ -1,6 +1,7 @@
 """Translation check (studio flow, its own stage after translation): an LLM on OpenRouter reads each segment's source and
 translation in windows and rewrites the ones that would run too long after TTS, read wrongly where a sentence
-was cut across segments, have bad punctuation, or are wrong, untranslated or too literal. Edits are applied at
+was cut across segments, have bad punctuation, are wrong, untranslated or too literal, or use the wrong
+grammatical gender for the speaker (each segment is sent with its speaker's detected gender). Edits are applied at
 once; the original translation is kept so each edit can be undone."""
 
 import json
@@ -14,10 +15,11 @@ from pathlib import Path
 import requests
 
 try:
-    from . import asr, translate
+    from . import asr, gender, translate
     from .asr import BACKOFF, MAX_WAIT, RETRIES, RETRY_AFTER_MAX
 except ImportError:
     import asr
+    import gender
     import translate
     from asr import BACKOFF, MAX_WAIT, RETRIES, RETRY_AFTER_MAX
 
@@ -34,15 +36,16 @@ TARGET_SPEED = 1.4
 DEFAULT_CHARS_PER_SEC = 14.0  # TTS speaking rate in characters per second, before any speed-up
 CHARS_PER_SEC: dict[str, float] = {}  # per-language overrides; tune from dubbed runs (tts_duration vs len(translation))
 
-ISSUES = ["too_long", "punctuation", "broken_meaning", "mistranslation", "too_literal", "untranslated"]
+ISSUES = ["too_long", "punctuation", "broken_meaning", "mistranslation", "too_literal", "untranslated", "wrong_gender"]
 
 PROMPT = """You check a machine translation from {source} into {target} that will be dubbed over a video.
 Each segment is one speaker's line in a fixed time slot; its translation is read aloud by text-to-speech and
 must fit that slot.
 
-You get a JSON list of segments in time order with: id, speaker, slot_s (slot length in seconds), source
-(the original words, from speech recognition, so it may have small errors), translation, chars (length of the
-translation), max_chars (the longest translation that fits the slot at a comfortable pace) and editable.
+You get a JSON list of segments in time order with: id, speaker, gender (the speaker's gender detected from
+their voice: "female", "male" or "unknown"), slot_s (slot length in seconds), source (the original words, from
+speech recognition, so it may have small errors), translation, chars (length of the translation), max_chars
+(the longest translation that fits the slot at a comfortable pace) and editable.
 Segments with editable=false are context only: never return them.
 
 Check every editable segment for these issues:
@@ -58,16 +61,25 @@ Check every editable segment for these issues:
   needed, the neighbouring segment of the same speaker, moving words between them so each reads naturally
   in order. Never move words between different speakers or into a non-editable segment.
 - punctuation: missing, wrong or excessive punctuation that would make the speech pause in the wrong place.
+- wrong_gender: where the speaker talks about themselves (I, me, my, we when it plainly means the speaker),
+  the gendered forms in {target} (verb endings, adjectives, participles, self-references) must match the
+  segment's gender, e.g. in Hindi a female speaker says "main ja rahi hoon", a male "main ja raha hoon".
+  Fix only those forms, keeping the rest of the wording. Do not flag it:
+  - when gender is "unknown";
+  - for words about other people (he, she, you, they, names): those follow the source and the context,
+    not the speaker's gender;
+  - when the translation has no gendered form referring to the speaker, or the source makes clear the
+    speaker is quoting or playing someone else.
 
 Rules:
 - Keep the style of the existing translation: the same script and register, and keep common English words
   in English where the translation already does.
 - Keep names, numbers and terms consistent with the neighbouring segments.
 - Leave segments that are fine alone. Return only the segments you change.
-- For each one give all the issues it had, its full new translation, and a short reason in English.
+- For each one give all the issues it had and its full new translation. Do not explain your changes.
 
-Reply with JSON only: {"edits": [{"id": <id>, "issues": [<issue>, ...], "translation": "<new text>",
-"reason": "<why>"}]}. If nothing needs changing, reply {"edits": []}."""
+Reply with JSON only: {"edits": [{"id": <id>, "issues": [<issue>, ...], "translation": "<new text>"}]}.
+If nothing needs changing, reply {"edits": []}."""
 
 # The user message and the JSON reply format (SCHEMA, sent as response_format) are fixed. The system prompt
 # above is the default; a run can use its own, edited in the UI. {source} and {target} are replaced by the
@@ -77,6 +89,11 @@ MAX_PROMPT_CHARS = 20000
 
 def render_prompt(prompt: str, source: str, target: str) -> str:
     return prompt.replace("{source}", source).replace("{target}", target)
+
+
+def edited(chunk: dict) -> bool:
+    """The user rewrote this segment's transcript or translation: the check leaves it alone."""
+    return bool(chunk.get("text_edited") or chunk.get("translation_edited"))
 
 
 def reset_chunks(chunks: list[dict]):
@@ -100,9 +117,8 @@ SCHEMA = {
                     "id": {"type": "integer"},
                     "issues": {"type": "array", "items": {"type": "string", "enum": ISSUES}},
                     "translation": {"type": "string"},
-                    "reason": {"type": "string"},
                 },
-                "required": ["id", "issues", "translation", "reason"],
+                "required": ["id", "issues", "translation"],
                 "additionalProperties": False,
             },
         }
@@ -154,8 +170,9 @@ def review_chunks(
     chunk["review"] = {issues, reason, model, changed, reviewed} (reviewed: the edited text, when changed) and,
     on the first edit, chunk["translation_original"]; or chunk["review_error"]. `progress()` is called after
     each window. `prompt` is the system prompt to use (default PROMPT). chunks.json is written even when the
-    check stops early. Returns stats."""
-    todo = [c for c in chunks if c.get("translation") and "review" not in c]
+    check stops early. Segments the user edited (text_edited / translation_edited) are never checked.
+    Returns stats."""
+    todo = [c for c in chunks if c.get("translation") and "review" not in c and not edited(c)]
     for c in todo:
         c.pop("review_error", None)
     stats = {"model": MODEL, "requests": 0, "attempts": 0, "dropped": [], "error": None, "raw_dir": jdir / "review_raw"}
@@ -168,6 +185,7 @@ def review_chunks(
         "lang": target,
         "prompt": prompt or PROMPT,
         "key": api_key(),
+        "genders": gender.load(jdir),  # {speaker: "female" | "male"}; read now, so a corrected gender is used
         # neighbours are looked up among all translated chunks, reviewed or not
         "order": [c for c in chunks if c.get("translation")],
     }
@@ -234,6 +252,7 @@ def _messages(window, ctx):
             {
                 "id": c["id"],
                 "speaker": c["speaker"],
+                "gender": ctx["genders"].get(c["speaker"], "unknown"),
                 "slot_s": round(c["end"] - c["start"], 2),
                 "source": c.get("text") or "",
                 "translation": c["translation"],

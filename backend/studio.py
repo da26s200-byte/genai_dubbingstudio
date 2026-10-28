@@ -46,6 +46,7 @@ STAGES = ["diarized", "transcribed", "translated", "dubbed"]
 RUNNING = {
     "uploaded", "trimming", "extracting_audio", "separating", "diarizing", "chunking", "transcribing", "translating",
     "reviewing", "synthesizing", "dubbing", "deleting", "lipsync_queued", "lipsync_analysing", "lipsyncing",
+    "refreshing",
 }
 
 # Lip-sync (lipsync/run.sh: a memory-capped subprocess on a free GPU). One job at a time across the app, since
@@ -168,6 +169,10 @@ def _segments(chunks: list[dict]) -> list[dict]:
             "tts_error": c.get("tts_error"),
             "dub": c.get("dub"),
             "dub_error": c.get("dub_error"),
+            "text_edited": bool(c.get("text_edited")),
+            "translation_edited": bool(c.get("translation_edited")),
+            "retranslate": bool(c.get("retranslate")),
+            "refresh": bool(c.get("refresh")),
         }
         for c in chunks
     ]
@@ -232,12 +237,15 @@ def _translate_done(chunks: list[dict]) -> int:
 
 
 def _review_total(chunks: list[dict]) -> int:
-    """Chunks the translation check works on: those with a translation."""
-    return sum(1 for c in chunks if c.get("translation"))
+    """Chunks the translation check works on: those with a translation that the user didn't edit."""
+    return sum(1 for c in chunks if c.get("translation") and not review.edited(c))
 
 
 def _review_done(chunks: list[dict]) -> int:
-    return sum(1 for c in chunks if c.get("translation") and (c.get("review") or c.get("review_error")))
+    return sum(
+        1 for c in chunks
+        if c.get("translation") and not review.edited(c) and (c.get("review") or c.get("review_error"))
+    )
 
 
 def _tts_total(chunks: list[dict]) -> int:
@@ -297,6 +305,7 @@ def _record(run_id: str, info: dict, chunks: list[dict]) -> dict:
         "dubbed_video_url": f"/download/{run_id}/dubbed_video" if info["stage"] == "dubbed" else None,
         "lipsync": info.get("lipsync"),
         "lipsync_video_url": f"/download/{run_id}/lipsynced_video" if info.get("lipsync") else None,
+        "refreshes": info.get("refreshes", 0),
     }
 
 
@@ -353,12 +362,30 @@ def list_runs():
     return sorted(out.values(), key=lambda r: r["created"] or "", reverse=True)[:50]
 
 
-@router.post("/youtube")
-def fetch_youtube(url: str = Body(...), height: int = Body(youtube.MAX_HEIGHT)):
-    """Start downloading a YouTube video (at most 720p, at most 60 min) so it can be previewed. Poll
-    GET /v2/youtube/{fetch_id}; when it's "ready", create the run with that fetch_id."""
+@router.post("/youtube/info")
+def youtube_info(url: str = Body(..., embed=True)):
+    """Title, length and thumbnail of a YouTube link, without downloading it, so the part to download can be
+    picked."""
     try:
-        return youtube.start(url, height, _cfg["ffmpeg_bin"])
+        return youtube.probe(url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@router.post("/youtube")
+def fetch_youtube(
+    url: str = Body(...),
+    height: int = Body(youtube.MAX_HEIGHT),
+    start: float | None = Body(None),
+    end: float | None = Body(None),
+):
+    """Start downloading a YouTube video (at most 720p), or only start..end of it (seconds; at most 60 min),
+    to start a run from. Poll GET /v2/youtube/{fetch_id}; when it's "ready", create the run with that
+    fetch_id."""
+    try:
+        return youtube.start(url, height, _cfg["ffmpeg_bin"], start, end)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -421,10 +448,10 @@ async def create_run(
     # a trimmed upload is kept as original.*; input.* is always the video the run works on
     suffix = ".mp4" if file is None else Path(file.filename or "").suffix or ".mp4"
     upload_path = jdir / f"{'original' if portion else 'input'}{suffix}"
-    source_url = None
+    source_url = source_section = None
     if file is None:
         fetched = youtube.take(fetch_id, upload_path)
-        name, source_url = fetched["title"], fetched["url"]
+        name, source_url, source_section = fetched["title"], fetched["url"], fetched.get("section")
     else:
         name = file.filename or "video"
         with upload_path.open("wb") as f:
@@ -434,6 +461,7 @@ async def create_run(
         "run_id": run_id,
         "name": name,
         "source_url": source_url,
+        "source_section": source_section,
         "created": _now(),
         "language": language,
         "range": portion,
@@ -611,6 +639,105 @@ def choose_translation(run_id: str, seg_id: int, body: dict = Body(default={})):
     return runs[run_id]
 
 
+def _edited_text(body: dict) -> str:
+    text = (body.get("text") or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="the text can't be empty")
+    if len(text) > 5000:
+        raise HTTPException(status_code=400, detail="the text is too long (at most 5000 characters)")
+    return text
+
+
+def _edit_segment(run_id: str, seg_id: int, stage: str, edit):
+    """Load the run, check it's editable, apply `edit(info, chunk)` to the segment and save chunks.json."""
+    jdir, info, _ = _load(run_id)
+    if info.get("legacy"):
+        raise HTTPException(status_code=403, detail="earlier jobs are read-only in the studio")
+    if not _reached(info, stage):
+        raise HTTPException(status_code=409, detail=f"the run isn't {stage} yet")
+    with _lock:  # held throughout, so no step can start meanwhile
+        if runs.get(run_id, {}).get("status") in RUNNING:
+            raise HTTPException(status_code=409, detail="a step is already running for this run")
+        chunks = json.loads((jdir / "chunks.json").read_text())
+        c = next((c for c in chunks if c["id"] == seg_id), None)
+        if c is None:
+            raise HTTPException(status_code=404, detail="no segment with this id")
+        edit(info, c)
+        (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
+    _set(run_id, segments=_segments(chunks))
+    return runs[run_id]
+
+
+@router.put("/runs/{run_id}/segments/{seg_id}/text")
+def edit_text(run_id: str, seg_id: int, body: dict = Body(default={})):
+    """The user's own transcript for a segment: body {"text": ...}. Once the segment has a translation, it is
+    marked `retranslate` and `refresh`: POST .../refresh translates it again (and redoes its dub and lip-sync).
+    Edited segments are never sent to the translation check."""
+    text = _edited_text(body)
+
+    def edit(info, c):
+        if text == c.get("text"):
+            return
+        c["text"] = text
+        c.pop("error", None)
+        c["text_edited"] = True
+        # once translated (or the run is), it needs its own translation; else the translation step does it
+        if c.get("translation") is not None or _reached(info, "translated"):
+            c["retranslate"] = c["refresh"] = True
+
+    return _edit_segment(run_id, seg_id, "transcribed", edit)
+
+
+@router.put("/runs/{run_id}/segments/{seg_id}/translation")
+def edit_translation(run_id: str, seg_id: int, body: dict = Body(default={})):
+    """The user's own translation for a segment: body {"text": ...}. Replaces the check's result and any
+    pending re-translation. In a dubbed run the segment is marked `refresh`: POST .../refresh redoes its
+    speech, its fit and its lip-sync."""
+    text = _edited_text(body)
+
+    def edit(info, c):
+        if text == c.get("translation") and not c.get("retranslate"):
+            return
+        review.set_translation(c, text)
+        c["translation_edited"] = True
+        for k in ("translation_error", "review", "review_error", "translation_original", "retranslate"):
+            c.pop(k, None)
+        if info["stage"] == "dubbed":
+            c["refresh"] = True
+        else:
+            c.pop("refresh", None)
+
+    return _edit_segment(run_id, seg_id, "translated", edit)
+
+
+@router.post("/runs/{run_id}/segments/{seg_id}/refresh")
+def refresh_segment(run_id: str, seg_id: int):
+    """Redo one edited segment (marked `refresh`) and nothing else: its translation if its transcript was
+    edited, then, in a dubbed run, its speech with the run's voices and style, a vanilla fit of it alone spliced
+    into the dub, and, if the run was lip-synced, the lip-sync of its part. Status "refreshing"; the record's
+    `refresh` = {segment, step} says which part is running."""
+    jdir, info, chunks = _load(run_id)
+    if info.get("legacy"):
+        raise HTTPException(status_code=403, detail="earlier jobs are read-only in the studio")
+    c = next((c for c in chunks if c["id"] == seg_id), None)
+    if c is None:
+        raise HTTPException(status_code=404, detail="no segment with this id")
+    if not c.get("refresh"):
+        raise HTTPException(status_code=409, detail="nothing to refresh: the segment wasn't edited since")
+    try:
+        if c.get("retranslate") and info["target_language"] != info["language"]:
+            asr.api_key("translate")
+        if info["stage"] == "dubbed":
+            asr.api_key("tts")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+    if not _claim(run_id, "refreshing"):
+        raise HTTPException(status_code=409, detail="a step is already running for this run")
+    _set(run_id, refresh={"segment": seg_id, "step": None}, lipsync_progress=None)
+    _start(run_id, _refresh_step, jdir, info, chunks, seg_id)
+    return runs[run_id]
+
+
 @router.post("/runs/{run_id}/speakers/{speaker}/gender")
 def set_speaker_gender(run_id: str, speaker: int, body: dict = Body(default={})):
     """Corrects a speaker's gender: body {"gender": "female" | "male" | "unknown"}. Saved in diarization.json
@@ -765,6 +892,7 @@ def _diarize_step(run_id: str, jdir: Path, upload_path: Path, info: dict):
     _set(run_id, status="diarizing")
     start = time.perf_counter()
     turns = diarization.diarize_vocals(jdir, vocals_path, _cfg["ffmpeg_bin"])
+    turns = _faces_step(run_id, jdir, video_path, turns)
     _set(run_id, status="chunking")
     chunks = diarization.make_chunks(jdir, turns)
     diarization_s = time.perf_counter() - start
@@ -779,6 +907,19 @@ def _diarize_step(run_id: str, jdir: Path, upload_path: Path, info: dict):
     _set(run_id, **_record(run_id, info, chunks), status="diarized")
 
 
+def _faces_step(run_id: str, jdir: Path, video_path: Path, turns):
+    """Faces and Light-ASD on the original video (lipsync/faces.py, the lip-sync's GPU slot, still status
+    "diarizing") -> faces.json, reused by the lip-sync pre-pass; its diarization fixes are recorded, and
+    applied if diarization.ASD_APPLY. If it fails, the audio-only turns stay."""
+    with _lipsync_slot:
+        try:
+            _lipsync_proc(run_id, jdir, "faces", video_path.name, log="faces.log")
+        except Exception as exc:
+            (jdir / "faces.json").unlink(missing_ok=True)
+            return diarization.apply_faces(jdir, turns, error=str(exc))
+    return diarization.apply_faces(jdir, turns)
+
+
 def _asr_step(run_id: str, jdir: Path, info: dict, target: str | None, redo: bool = False, language: str | None = None):
     chunks = json.loads((jdir / "chunks.json").read_text())
     if redo:  # every segment is sent again; what came after the transcript is kept, but outdated
@@ -786,7 +927,8 @@ def _asr_step(run_id: str, jdir: Path, info: dict, target: str | None, redo: boo
             info["language"] = language
         for c in chunks:
             c["text"] = None
-            c.pop("error", None)
+            for k in ("error", "text_edited", "retranslate", "refresh"):
+                c.pop(k, None)
         _mark_stale(info, chunks, "translation", "dub", "lipsync")
         _save_info(jdir, info)
         _set(run_id, language=info["language"], language_name=asr.LANGUAGES[info["language"]], stale=info["stale"])
@@ -825,7 +967,7 @@ def _translate_step(run_id: str, jdir: Path, info: dict, chunks: list[dict], tar
             if c.get("tts_file"):  # see review.set_translation
                 c.setdefault("tts_text", c.get("translation"))
             c.pop("translation", None)
-            for k in ("review", "review_error", "translation_original"):
+            for k in ("review", "review_error", "translation_original", "translation_edited", "retranslate", "refresh"):
                 c.pop(k, None)
         c.pop("translation_error", None)
     info["target_language"] = target
@@ -898,10 +1040,16 @@ def _dub_step(run_id: str, jdir: Path, info: dict, chunks: list[dict], voices: d
     def report():  # called once after the previous TTS results are cleared, then after every segment
         _set(run_id, segments=_segments(chunks), tts_done=_tts_done(chunks), tts_total=_tts_total(chunks))
 
+    pending = {c["id"] for c in chunks if c.get("retranslate")}  # edited transcripts not translated again yet
+    if pending:
+        _retranslate(jdir, info, chunks, pending)
     start = time.perf_counter()
     stats = tts.synthesize_chunks(
         jdir, chunks, info["target_language"], voices, progress=report, style=style, reuse=True
     )
+    for c in chunks:  # the whole dub is redone from speech that matches each segment's text
+        if not c.get("retranslate"):
+            c.pop("refresh", None)
     info["voices"] = stats["voices"]
     info["tts_style"] = style
     info["tts_failed"] = stats["failed"]
@@ -941,9 +1089,17 @@ def _lipsync_step(run_id: str, jdir: Path, info: dict, chunks: list[dict]):
         _set(run_id, status="lipsyncing")
         _lipsync_proc(run_id, jdir, "worker")
 
+    info["lipsync"] = _lipsync_info(jdir)
+    info["timings"] = {**info.get("timings", {}), "lipsync": round(time.perf_counter() - start, 2)}
+    _save_info(jdir, info)
+    _set(run_id, **_record(run_id, info, chunks), status="dubbed", lipsync_progress=None)
+
+
+def _lipsync_info(jdir: Path) -> dict:
+    """run.json's `lipsync`, from the pre-pass's plan.json and the worker's clips.json."""
     plan = json.loads((jdir / "lipsync" / "plan.json").read_text())
     summary = json.loads((jdir / "lipsync" / "clips.json").read_text())["summary"]
-    info["lipsync"] = {
+    return {
         "people": plan["people"],
         "speaker_person": plan["speaker_person"],
         **{k: summary[k] for k in ("ranges", "kept", "rejected", "skipped", "range_seconds", "kept_seconds")},
@@ -951,17 +1107,93 @@ def _lipsync_step(run_id: str, jdir: Path, info: dict, chunks: list[dict]):
         "peak_ram_mb": summary["peak_anon_mb"],
         "peak_vram_mb": summary["peak_vram_mb"],
     }
-    info["timings"] = {**info.get("timings", {}), "lipsync": round(time.perf_counter() - start, 2)}
+
+
+def _retranslate(jdir: Path, info: dict, chunks: list[dict], ids: set[int]) -> list[int]:
+    """Translate again the segments in `ids` (their transcript was edited). A segment whose request fails keeps
+    its old translation and its `retranslate` mark, with translation_error. Returns the ids that failed."""
+    todo = [c for c in chunks if c["id"] in ids]
+    old = {c["id"]: c.get("translation") for c in todo}
+    for c in todo:
+        if c.get("tts_file"):  # see review.set_translation
+            c.setdefault("tts_text", c.get("translation"))
+        c["translation"] = None
+        for k in ("review", "review_error", "translation_original", "translation_edited"):
+            c.pop(k, None)
+    try:
+        translate.translate_chunks(jdir, chunks, info["language"], info["target_language"], only=ids)
+    finally:
+        for c in todo:
+            if c.get("translation") is None:
+                c["translation"] = old[c["id"]]
+            else:
+                c.pop("retranslate", None)
+        (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
+    return [c["id"] for c in todo if c.get("retranslate")]
+
+
+def _refresh_step(run_id: str, jdir: Path, info: dict, chunks: list[dict], seg_id: int):
+    """One edited segment, the rest of the run untouched: its translation (if its transcript was edited); in a
+    dubbed run, its speech (the run's voices and style), a vanilla fit of it alone spliced into the dub
+    (dubbing.refit_segments; a merged block it was part of is taken apart, each of its segments fitted alone);
+    if the run was lip-synced, the pre-pass again (it reuses faces.json) and the worker on the ranges where
+    the dub changed (--update), keeping the other clips. A failure leaves the segment marked `refresh`."""
+    c = next(c for c in chunks if c["id"] == seg_id)
+    start = time.perf_counter()
+
+    def step(name):
+        _set(run_id, refresh={"segment": seg_id, "step": name}, segments=_segments(chunks))
+
+    if c.get("retranslate"):
+        step("translating")
+        if _retranslate(jdir, info, chunks, {seg_id}):
+            raise RuntimeError(f"translation failed: {c.get('translation_error')}")
+
+    if info["stage"] == "dubbed":
+        step("synthesizing")
+        voices = {int(s): v for s, v in (info.get("voices") or {}).items()}
+        stats = tts.synthesize_chunks(
+            jdir, chunks, info["target_language"], voices, style=info.get("tts_style"), reuse=True, only={seg_id}
+        )
+        info["tts_failed"] = stats["failed"]
+        if not c.get("tts_file"):
+            raise RuntimeError(f"speech failed: {c.get('tts_error')}")
+
+        step("dubbing")
+        fit = dubbing.refit_segments(jdir, chunks, {seg_id}, jdir / info["video"], _cfg["ffmpeg_bin"])
+        info["dub"] = {**info["dub"], **fit["summary"]}
+        info["refreshes"] = info.get("refreshes", 0) + 1  # the dub's files changed (the UI's cache key)
+        _save_info(jdir, info)
+        _set(run_id, **_record(run_id, info, chunks))
+
+        if info.get("lipsync"):  # until this is done, the segment's `refresh` mark says its lip-sync is old
+            (jdir / "lipsync" / "progress.json").unlink(missing_ok=True)
+            step("lipsync_queued")
+            with _lipsync_slot:
+                step("lipsync_analysing")
+                _lipsync_proc(run_id, jdir, "prepass")
+                step("lipsyncing")
+                t0, t1 = fit["span"]
+                _lipsync_proc(
+                    run_id, jdir, "worker", "--update", f"{t0},{t1}", "--speakers", ",".join(map(str, fit["speakers"]))
+                )
+            info["lipsync"] = _lipsync_info(jdir)
+            info["refreshes"] += 1
+
+    c.pop("refresh", None)
+    (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
+    info["timings"] = {**info.get("timings", {}), "refresh": round(time.perf_counter() - start, 2)}
     _save_info(jdir, info)
-    _set(run_id, **_record(run_id, info, chunks), status="dubbed", lipsync_progress=None)
+    _set(run_id, **_record(run_id, info, chunks), status=info["stage"], refresh=None, lipsync_progress=None)
 
 
-def _lipsync_proc(run_id: str, jdir: Path, step: str):
-    """Run one lip-sync step (lipsync/run.sh) to the end, publishing the worker's progress.json every 2 s."""
-    log = jdir / "lipsync" / f"{step}.log"
+def _lipsync_proc(run_id: str, jdir: Path, step: str, *args: str, log: str | None = None):
+    """Run one lip-sync step (lipsync/run.sh) to the end, publishing the worker's progress.json every 2 s.
+    `log`: its log, relative to the run folder (default lipsync/<step>.log)."""
+    log = log or f"lipsync/{step}.log"
     progress = jdir / "lipsync" / "progress.json"
-    with open(log, "w") as f:
-        proc = subprocess.Popen([str(LIPSYNC / "run.sh"), step, str(jdir)], stdout=f, stderr=subprocess.STDOUT)
+    with open(jdir / log, "w") as f:
+        proc = subprocess.Popen([str(LIPSYNC / "run.sh"), step, str(jdir), *args], stdout=f, stderr=subprocess.STDOUT)
         while proc.poll() is None:
             time.sleep(2)
             if progress.exists():
@@ -970,10 +1202,10 @@ def _lipsync_proc(run_id: str, jdir: Path, step: str):
                 except (OSError, ValueError):
                     pass  # being replaced; the next read gets it
     if proc.returncode:
-        text = log.read_text(errors="replace")
+        text = (jdir / log).read_text(errors="replace")
         if "signal 9" in text:
             reason = "killed: it went over the lip-sync RAM cap"
         else:  # the last line that isn't /usr/bin/time's report
             lines = [l for l in text.splitlines() if l.strip() and not l.startswith("\t")]
             reason = lines[-1] if lines else f"exit code {proc.returncode}"
-        raise RuntimeError(f"lip-sync {step} failed: {reason} (see lipsync/{step}.log)")
+        raise RuntimeError(f"lip-sync {step} failed: {reason} (see {log})")

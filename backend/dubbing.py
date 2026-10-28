@@ -263,7 +263,10 @@ def _mix_and_mux(jdir: Path, out_dir: Path, track, video_path: Path | None, ffmp
 MAX_SPEED = 1.58  # every strategy: no unit is sped up beyond this; what still doesn't fit runs past its slot
 MERGE_GAP = 0.8  # merged: same-speaker neighbours less than this far apart form one block
 BAND = 0.2  # banded: every unit's speed is at least the fastest unit's speed minus this
-CADENCE_BAND = 0.3  # cadence: the same, with this band
+CADENCE_BAND = 0.35  # cadence: the same, with this band ...
+CADENCE_MIN_FLOOR = 1.1  # ... and a floor of at least this ...
+CADENCE_MIN_FLOOR_FROM = 1.3  # ... when the fastest unit's speed is above this
+CADENCE_NEIGHBOUR_STEP = 0.2  # cadence: neighbouring units' speeds differ by at most this (the slower one is raised)
 STRETCH_PAUSE = 0.5  # banded: pauses inside a sped-up clip at least this long are stretched ...
 STRETCH_PAUSE_FINE = 0.25  # ... banded_fine: or at least this long, so single sentences can stretch too
 STRETCH_MAX = 1.5  # ... but never beyond this; what's still missing stays as silence at the end
@@ -274,7 +277,7 @@ EDGE_PAD_S = 0.02  # TTS edge silence kept when trimming
 MIN_SPEECH_BRIDGE_S = 0.05  # silences shorter than this inside speech (plosives) count as speech
 MIN_NOISE_SPIKE_S = 0.04  # speech shorter than this between silences counts as silence
 ORIG_PAUSE_MIN_S = 0.20  # silences in the original at least this long are pauses to align to
-TTS_PAUSE_CANDIDATE_S = 0.12  # silences in the TTS at least this long are pauses that can be aligned
+TTS_PAUSE_CANDIDATE_S = 0.20  # silences in the TTS at least this long are pauses that can be aligned
 UNMATCHED_TTS_PAUSE_THRESH_S = 0.25  # a TTS pause the original doesn't have, longer than this, ...
 UNMATCHED_TTS_PAUSE_FLOOR_S = 0.15  # ... shrinks to this when its unit needs a speed-up
 PROGRESS_TOLERANCE = 0.12  # a TTS and an original pause pair up when their share of speech before them differs by at most this
@@ -283,6 +286,7 @@ LOCAL_SPEED_MAX_RATIO = 1.20  # ... of the unit's speed
 ONSET_MAX_S = 0.40  # at most this much of the original's silence before its first word is kept before the dub
 UNMATCHED_STRETCH_WEIGHT = 0.05  # leftover time barely stretches unmatched pauses ...
 UNMATCHED_STRETCH_MAX_S = 0.30  # ... and never beyond this
+MATCHED_PAUSE_SLACK_S = 0.30  # a matched pause grows to at most max(its length, the original's) + this (and STRETCH_MAX)
 SPEED_PENALTY = 0.5  # alignment score lost per 1x between a stretch's speed and the unit's
 _BANDED = (
     f"Merged, then every unit is sped up to at least the fastest unit's speed minus {BAND}x, so the pace "
@@ -305,10 +309,12 @@ STRATEGIES = {
     "banded_fine": _BANDED.format(pause=STRETCH_PAUSE_FINE),
     "cadence": (
         "Aligns vocal onset and internal pauses to the original speaker's pauses while keeping phrase speeds "
-        f"even (up to {MAX_SPEED}x). Banded's units, a speed floor of the fastest unit's speed minus {CADENCE_BAND}x, "
-        "on clips with their edge silence trimmed; "
+        f"even (up to {MAX_SPEED}x). Banded's units, a speed floor of the fastest unit's speed minus {CADENCE_BAND}x "
+        f"(at least {CADENCE_MIN_FLOOR}x when the fastest is above {CADENCE_MIN_FLOOR_FROM}x), neighbouring units "
+        f"within {CADENCE_NEIGHBOUR_STEP}x of each other, on clips with their edge silence trimmed; "
         "TTS pauses the original doesn't have are shortened when the unit needs a speed-up, matching pauses are "
-        "stretched so speech resumes when the speaker resumes, and leftover time goes mostly to those pauses."
+        f"stretched so speech resumes when the speaker resumes (each to at most the longer of the two pauses + "
+        f"{MATCHED_PAUSE_SLACK_S} s), and leftover time goes mostly to those pauses, the rest stays at the end."
     ),
 }
 
@@ -425,12 +431,20 @@ def build_speed_dub(
     # banded / cadence: no unit is more than BAND (cadence: CADENCE_BAND) slower than the fastest one (at most MAX_SPEED)
     floored = banded or cadence
     band = CADENCE_BAND if cadence else BAND
-    floor = max(min(max((b[2] for b in blocks), default=1.0), MAX_SPEED) - band, 1.0) if floored else 1.0
+    fastest = min(max((b[2] for b in blocks), default=1.0), MAX_SPEED)
+    floor = max(fastest - band, 1.0) if floored else 1.0
+    if cadence and fastest > CADENCE_MIN_FLOOR_FROM:
+        floor = max(floor, CADENCE_MIN_FLOOR)
+    speeds = [min(max(b[2], floor), MAX_SPEED) for b in blocks]
+    if cadence:  # neighbours within CADENCE_NEIGHBOUR_STEP: a forward and a backward pass raise the slower one
+        for i in range(1, len(speeds)):
+            speeds[i] = max(speeds[i], speeds[i - 1] - CADENCE_NEIGHBOUR_STEP)
+        for i in range(len(speeds) - 2, -1, -1):
+            speeds[i] = max(speeds[i], speeds[i + 1] - CADENCE_NEIGHBOUR_STEP)
 
     # 4. each unit sped up as a whole; banded fills a unit that would end early (gaps, then pauses), cadence
     # aligns its pauses to the original's, then fills it
-    for u, (block, span, needed, offsets, gaps), plan in zip(units, blocks, plans):
-        speed = min(max(needed, floor), MAX_SPEED)
+    for u, (block, span, needed, offsets, gaps), plan, speed in zip(units, blocks, plans, speeds):
         stretch, inserts, segs = None, [], None
         try:
             y = _ffmpeg_pcm(ffmpeg_bin, block, DUB_SR, DUB_SR, _atempo_chain(speed)) if speed > 1.0 else block
@@ -492,6 +506,103 @@ def build_speed_dub(
     if cadence:
         summary["matched_pauses"] = sum(c["dub"]["matched_pauses"] for c in chunks if c.get("dub"))
     return summary
+
+
+def refit_segments(jdir: Path, chunks: list[dict], ids, video_path: Path | None, ffmpeg_bin: str) -> dict:
+    """After a segment was edited (studio): the units holding `ids` are taken apart and each of their segments
+    is fitted alone as in vanilla (its whole clip, loudness-matched, sped up just enough to fit its slot, at
+    most MAX_SPEED; no floor, no trimming, no pause changes). The rest of the dub stays as it is: the track is
+    rebuilt from dub/*.wav and mixed again. Those segments' "dub" gets `refit: "vanilla"`. Returns {ids (the
+    segments refitted), span ([t0, t1], where the dub changed: the old and the new placement), speakers,
+    summary (the dub summary's counts, redone)}."""
+    dub_dir = jdir / "dub"
+    by_id = {c["id"]: c for c in chunks}
+    units = {by_id[i]["dub"]["unit"] for i in ids if by_id[i].get("dub")}
+    redo = [c for c in chunks if c["id"] in ids or (c.get("dub") and c["dub"]["unit"] in units)]
+    spans = []
+    for c in redo:
+        spans.append((c["start"], c["end"]))
+        d = c.get("dub")
+        if d:  # where its old dub played, as in lipsync/prepass.py's speaking_ranges
+            u0 = by_id[d["unit"]]["start"]
+            ps = u0 + (c["start"] - u0) / d["speed"]
+            spans.append((ps, ps + d["duration"]))
+    for u in units:
+        (dub_dir / f"{u:04d}.wav").unlink(missing_ok=True)
+
+    orig, orig_sr = _read_wav(jdir / "vocals_16k.wav")
+    for c in redo:
+        c.pop("dub", None)
+        c.pop("dub_error", None)
+        if not c.get("tts_file"):
+            continue
+        try:
+            x, sr = _read_wav(jdir / c["tts_file"])
+            if sr != DUB_SR:
+                x = _ffmpeg_pcm(ffmpeg_bin, x, sr, DUB_SR)
+            if not len(x):
+                raise ValueError("TTS audio is empty")
+            gain = 1.0
+            a, b = int(c["start"] * orig_sr), int(c["end"] * orig_sr)
+            if _level(x, DUB_SR) > 0:
+                gain = float(np.clip(_level(orig[a:b], orig_sr) / _level(x, DUB_SR), *GAIN_RANGE))
+            x = (x * gain).astype(np.float32)
+            slot = float(c["end"] - c["start"])
+            length = len(x) / DUB_SR
+            vanilla = _fit_speed(length, slot)
+            speed = min(vanilla, MAX_SPEED)
+            y = _ffmpeg_pcm(ffmpeg_bin, x, DUB_SR, DUB_SR, _atempo_chain(speed)) if speed > 1.0 else x
+        except Exception as exc:
+            c["dub_error"] = str(exc)
+            continue
+        _write_wav(dub_dir / f"{c['id']:04d}.wav", y, DUB_SR)
+        c["dub"] = {
+            "slot": round(slot, 3),
+            "tts_duration": round(length, 3),
+            "vanilla_speed": round(vanilla, 3),
+            "speed": round(speed, 3),
+            "duration": round(length / speed, 3),
+            "gain": round(gain, 3),
+            "unit": c["id"],
+            "unit_size": 1,
+            "refit": "vanilla",
+        }
+        spans.append((c["start"], c["start"] + length / speed))
+
+    # the track again: every unit's audio at its first segment's start
+    track = np.zeros(int(math.ceil(len(orig) / orig_sr * DUB_SR)) + 1, dtype=np.float32)
+    for c in chunks:
+        if not c.get("dub") or c["dub"]["unit"] != c["id"]:
+            continue
+        y, _ = _read_wav(dub_dir / f"{c['id']:04d}.wav")
+        at = min(int(round(float(c["start"]) * DUB_SR)), len(track))
+        n = min(len(y), len(track) - at)
+        track[at : at + n] += y[:n]
+    _mix_and_mux(jdir, jdir, track, video_path, ffmpeg_bin, chunks)
+    (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
+
+    dubs = [c["dub"] for c in chunks if c.get("dub")]
+    sizes = {d["unit"]: d.get("unit_size", 1) for d in dubs}
+    speeds = sorted(d["speed"] for d in dubs)
+    summary = {
+        "fitted": len(speeds),
+        "failed": sum(1 for c in chunks if c.get("dub_error")),
+        "units": len(sizes),
+        "merged": sum(1 for s in sizes.values() if s > 1),
+        "sped_up": sum(1 for v in speeds if v > 1.0),
+        "min_speed": speeds[0] if speeds else None,
+        "median_speed": float(np.median(speeds)) if speeds else None,
+        "max_speed": speeds[-1] if speeds else None,
+        "refit_vanilla": sum(1 for d in dubs if d.get("refit")),
+    }
+    if any("matched_pauses" in d for d in dubs):
+        summary["matched_pauses"] = sum(d.get("matched_pauses", 0) for d in dubs)
+    return {
+        "ids": [c["id"] for c in redo],
+        "span": [round(min(a for a, _ in spans), 3), round(max(b for _, b in spans), 3)],
+        "speakers": sorted({c["speaker"] for c in redo}),
+        "summary": summary,
+    }
 
 
 def _fill_span(y, span, speed, gaps, min_pause):
@@ -712,11 +823,11 @@ def _cadence_fill(y, n_block, plan, speed, floor):
        SPEED_PENALTY * |stretch speed - speed| per stretch between anchors. A stretch is only allowed if the
        speed it needs is at most max(MAX_SPEED, the unit's) and its speed (at least 1 and the floor, at most
        MAX_SPEED) is within LOCAL_SPEED_MIN/MAX_RATIO of `speed`. Each anchor's pause grows (never shrinks, at
-       most to STRETCH_MAX) so the speech after it starts where the original's does.
+       most to _matched_cap) so the speech after it starts where the original's does.
     3. Time still missing at the end goes to the pauses after the last anchor: boundary gaps back toward the
        original's, matched pauses toward theirs (at most STRETCH_MAX), then by k * w (k solved by bisection):
-       w = max(x, y)^2 up to STRETCH_MAX for matched pauses, UNMATCHED_STRETCH_WEIGHT * x^2 up to
-       UNMATCHED_STRETCH_MAX_S for unmatched ones.
+       w = max(x, y)^2 up to _matched_cap for matched pauses, UNMATCHED_STRETCH_WEIGHT * x^2 up to
+       UNMATCHED_STRETCH_MAX_S for unmatched ones. What none of them can take stays as silence at the end.
     Silence goes in the middle of each pause. Returns (audio, per segment {duration, matched}, {stretched,
     restored, end_gap, onset})."""
     sr, hop = DUB_SR, int(round(DUB_SR * PAUSE_FRAME))
@@ -785,7 +896,7 @@ def _cadence_fill(y, n_block, plan, speed, floor):
     for i, j in anchors:
         ps, pe = at(tp[i]["a"]), at(tp[i]["b"])
         cur = (pe - ps) / sr
-        want = min(max(op[j]["b"] * pf - (lead_n + ps + added) / sr, cur), max(cur, STRETCH_MAX))
+        want = min(max(op[j]["b"] * pf - (lead_n + ps + added) / sr, cur), max(cur, _matched_cap(cur, op[j]["dur"])))
         n = int(round((want - cur) * sr))
         if n > 0:
             inserts.append(((ps + pe) // 2, n))
@@ -816,7 +927,11 @@ def _cadence_fill(y, n_block, plan, speed, floor):
             for i in tail
         }
         room = {
-            i: max((STRETCH_MAX if tp[i]["y"] is not None else UNMATCHED_STRETCH_MAX_S) - cur[i] - add[i], 0.0)
+            i: max(
+                (_matched_cap(cur[i], tp[i]["y"]) if tp[i]["y"] is not None else UNMATCHED_STRETCH_MAX_S)
+                - cur[i] - add[i],
+                0.0,
+            )
             for i in tail
         }
 
@@ -859,6 +974,11 @@ def _cadence_fill(y, n_block, plan, speed, floor):
         "end_gap": round(max(span - len(out) / sr, 0.0), 3),
         "onset": round(lead, 3),
     }
+
+
+def _matched_cap(x, y):
+    """Cadence: the longest a TTS pause of length x, matched to an original pause of length y, may grow to."""
+    return min(max(x, y) + MATCHED_PAUSE_SLACK_S, STRETCH_MAX)
 
 
 def _insert_silence(y, inserts):

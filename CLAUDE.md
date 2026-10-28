@@ -30,4 +30,4 @@
   commands I need to run.
 - Do not do follow-up work, cleanup, refactoring, or "improvements"
   I didn't ask for. Suggest them in one line at most.
-- After any change to the pipeline (backend code, stages, endpoints outputs), update pipeline.md to match, as part of the same task.
+- After any change to the pipeline (backend code, stages, endpoints outputs), update pipeline_final.md to match, as part of the same task.

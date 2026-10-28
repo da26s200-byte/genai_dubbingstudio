@@ -2,6 +2,7 @@
 
 Run with the LatentSync venv, through run.sh (RAM cap, free GPU):
     lipsync/run.sh worker <run dir> [--only 0,3]
+    lipsync/run.sh worker <run dir> --update <t0>,<t1> --speakers 2   (after one segment was edited)
 For each range of lipsync/plan.json: a fixed head crop (from its track's boxes) at 25 fps and that speaker's
 dubbed voice, then LatentSync (10 steps, guidance 1.5, DeepCache). Writes lipsync/clips/<range id>.mp4 (the
 synced crop, with its audio), lipsync/clips.json, lipsync/progress.json (polled by the app) and, last, the
@@ -10,6 +11,9 @@ run's lipsynced.mp4: the kept clips pasted back into dubbed.mp4. The model is lo
 Each synced clip is then checked with SyncNet against the same crop unsynced with the same audio: it is kept
 only if it scores at least KEEP_MIN and at least KEEP_GAIN more. Otherwise (or if SyncNet finds no face to
 score) the range is rejected and stays as in the original video.
+
+--update (after an edited segment's dub changed, with plan.json made again): only the given speakers' ranges
+overlapping t0..t1 are synced; the last run's other clips (clips.json) are kept, and the paste-back uses both.
 """
 
 import argparse
@@ -232,10 +236,10 @@ def composite(run, ls_dir, kept, w, h):
                 mask[:FEATHER, :] = np.minimum(mask[:FEATHER, :], ramp[:, None])
             else:
                 mask[-FEATHER:, :] = np.minimum(mask[-FEATHER:, :], ramp[::-1][:, None])
-        cv2.imwrite(str(ls_dir / "work" / f"mask_{c['id']}.png"), mask)
+        cv2.imwrite(str(ls_dir / "work" / f"mask_{j}.png"), mask)
         dur = c["end"] - c["start"]
-        inputs += ["-i", str(ls_dir / "clips" / f"{c['id']}.mp4"),
-                   "-loop", "1", "-framerate", str(FPS), "-t", f"{dur:.3f}", "-i", str(ls_dir / "work" / f"mask_{c['id']}.png")]
+        inputs += ["-i", str(ls_dir / c.get("file", f"clips/{c['id']}.mp4")),
+                   "-loop", "1", "-framerate", str(FPS), "-t", f"{dur:.3f}", "-i", str(ls_dir / "work" / f"mask_{j}.png")]
         ci, mi = 1 + 2 * j, 2 + 2 * j
         graph += [
             f"[{ci}:v]scale={b['side']}:{b['side']}:flags=lanczos,format=yuva420p[c{j}]",
@@ -260,11 +264,46 @@ def composite(run, ls_dir, kept, w, h):
     )
 
 
+def update_ranges(ls_dir, clip_dir, ranges, span, speakers):
+    """--update: the new plan's ranges to sync (the speakers' ranges overlapping the span, widened until no
+    old clip of theirs is cut in two) and the last run's clips that stay (all others). The kept ones are
+    renamed, since the new plan's range ids start at 0 again, and clips.json is rewritten at once, so a
+    failed update can be run again."""
+    lo, hi = map(float, span.split(","))
+    spk = {int(s) for s in speakers.split(",")}
+    prev = json.loads((ls_dir / "clips.json").read_text())
+    hit = lambda x: x["speaker"] in spk and x["start"] < hi and x["end"] > lo
+    while True:
+        both = [r for r in ranges if hit(r)] + [c for c in prev["clips"] if hit(c)]
+        a, b = min([lo, *(x["start"] for x in both)]), max([hi, *(x["end"] for x in both)])
+        if (a, b) == (lo, hi):
+            break
+        lo, hi = a, b
+    todo = [r for r in ranges if hit(r)]
+    old = [c for c in prev["clips"] if not hit(c)]
+    for c in prev["clips"]:
+        if c["status"] != "kept":
+            continue
+        if hit(c):
+            if "file" in c:  # renamed by an earlier update; the new plan's clips never reuse its name
+                (ls_dir / c["file"]).unlink(missing_ok=True)
+        elif "file" not in c:
+            name = f"keep{int(time.time())}_{c['id']}.mp4"
+            (clip_dir / f"{c['id']}.mp4").rename(clip_dir / name)
+            c["file"] = f"clips/{name}"
+    (ls_dir / "clips.json").write_text(json.dumps(prev, indent=1))
+    print(f"UPDATE {lo:.2f}-{hi:.2f}s speakers {sorted(spk)}: {len(todo)} range(s) to sync, {len(old)} kept as they were",
+          flush=True)
+    return todo, old
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("run_dir")
     ap.add_argument("--only", help="comma-separated range ids")
     ap.add_argument("--composite-only", action="store_true", help="redo only the paste-back from clips.json")
+    ap.add_argument("--update", help="t0,t1 (s): redo only --speakers' ranges overlapping this span, keep the other clips")
+    ap.add_argument("--speakers", help="comma-separated speakers, for --update")
     args = ap.parse_args()
     run = Path(args.run_dir).resolve()
     ls_dir = run / "lipsync"
@@ -290,6 +329,9 @@ def main():
     if args.only:
         keep = {int(x) for x in args.only.split(",")}
         ranges = [r for r in ranges if r["id"] in keep]
+    old = []  # --update: the last run's clips that stay
+    if args.update:
+        ranges, old = update_ranges(ls_dir, clip_dir, ranges, args.update, args.speakers)
     tracks = {t["id"]: t for t in plan["tracks"]}
     progress = Progress(ls_dir / "progress.json", ranges)
 
@@ -368,7 +410,8 @@ def main():
     torch.cuda.empty_cache()
     progress.write(force=True, status="compositing", eta_s=None)
     s = time.perf_counter()
-    composite(run, ls_dir, [x for x in results if x["status"] == "kept"], w, h)
+    clips = old + results  # --update: with the last run's clips that stay
+    composite(run, ls_dir, [x for x in clips if x["status"] == "kept"], w, h)
     t_composite = time.perf_counter() - s
 
     peaks.stop()
@@ -379,17 +422,17 @@ def main():
                     "lipsync": round(sum(x["seconds"] for x in results), 1),
                     "check": round(sum(x.get("check_seconds", 0) for x in results), 1),
                     "composite": round(t_composite, 1), "total": round(time.perf_counter() - t0, 1)},
-        "ranges": len(results),
-        "kept": [x["id"] for x in results if x["status"] == "kept"],
-        "rejected": [x["id"] for x in results if x["status"] == "rejected"],
-        "skipped": [x["id"] for x in results if x["status"] == "skipped"],
-        "range_seconds": round(progress.total, 2),
-        "kept_seconds": round(sum(x["end"] - x["start"] for x in results if x["status"] == "kept"), 2),
+        "ranges": len(clips),
+        "kept": [x["id"] for x in clips if x["status"] == "kept"],
+        "rejected": [x["id"] for x in clips if x["status"] == "rejected"],
+        "skipped": [x["id"] for x in clips if x["status"] == "skipped"],
+        "range_seconds": round(sum(x["end"] - x["start"] for x in clips), 2),
+        "kept_seconds": round(sum(x["end"] - x["start"] for x in clips if x["status"] == "kept"), 2),
         "peak_rss_mb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024),
         "peak_anon_mb": peaks.anon_mb,
         "peak_vram_mb": peaks.vram_mb,
     }
-    (ls_dir / "clips.json").write_text(json.dumps({"summary": summary, "clips": results}, indent=1))
+    (ls_dir / "clips.json").write_text(json.dumps({"summary": summary, "clips": clips}, indent=1))
     progress.write(force=True, status="done", seconds_done=round(progress.total, 2), eta_s=0)
     print("WORKER " + json.dumps(summary), flush=True)
 

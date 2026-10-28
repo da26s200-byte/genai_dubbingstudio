@@ -3,7 +3,8 @@
 Run with the LatentSync venv, through run.sh (RAM cap, free GPU):
     lipsync/run.sh prepass <run dir> [--debug]
 Reads input.mp4, vocals_16k.wav (the ORIGINAL vocals), diarization.json and chunks.json of a dubbed run and
-writes <run dir>/lipsync/plan.json, plus debug.mp4 and timeline.png with --debug. Frames are streamed from
+writes <run dir>/lipsync/plan.json, plus debug.mp4 and timeline.png with --debug. If the run has faces.json
+(lipsync/faces.py, made at diarization), its shots, tracks, people and scores are reused. Frames are streamed from
 ffmpeg, never held whole; only boxes, landmarks, embeddings and 112 px face patches are kept.
 """
 
@@ -496,23 +497,11 @@ def timeline(out, n, tracks, turns, ranges, shots):
     plt.close(fig)
 
 
-# ---------- main ----------
+# ---------- faces: analysis shared with faces.py ----------
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("run_dir")
-    ap.add_argument("--debug", action="store_true", help="also write debug.mp4 and timeline.png")
-    args = ap.parse_args()
-    run = Path(args.run_dir)
-    out = run / "lipsync"
-    out.mkdir(exist_ok=True)
-    torch.cuda.set_per_process_memory_fraction(GPU_FRACTION)
-    peaks, times, t0 = Peaks(), {}, time.perf_counter()
-
-    video = run / "input.mp4"
-    w, h, src_fps = probe(video)
-    turns = json.loads((run / "diarization.json").read_text())["turns"]
-    chunks = json.loads((run / "chunks.json").read_text())
+def analyse(run, video, w, h, times):
+    """Shots, face tracks, people and Light-ASD scores of a run's video against its original vocals.
+    Returns (frames, shots, tracks, people); times gets each stage's seconds."""
     sr, vocals = wavfile.read(run / "vocals_16k.wav")
     if sr != 16000 or vocals.dtype != np.int16:
         raise ValueError("vocals_16k.wav must be 16 kHz int16")
@@ -536,9 +525,67 @@ def main():
     for t in tracks:
         a, b = t["f0"] * 16000 // FPS, (t["f1"] + 1) * 16000 // FPS
         t["scores"] = asd.score(t["patches"], vocals[a:b])
-        t["smooth_scores"] = np.convolve(np.pad(t["scores"], 2, mode="edge"), np.ones(5) / 5, mode="valid")
+        t["smooth_scores"] = smooth(t["scores"])
         del t["patches"]
     times["asd"] = time.perf_counter() - s
+    return len(dets), shots, tracks, n_people
+
+
+def smooth(scores):
+    return np.convolve(np.pad(scores, 2, mode="edge"), np.ones(5) / 5, mode="valid")
+
+
+FACE_FIELDS = ("id", "shot", "person", "f0", "f1", "detected", "height", "motion", "static", "eligible")
+
+
+def save_faces(path, n, shots, tracks, n_people, extra):
+    """faces.json: what analyse() found, enough for the pre-pass to skip it."""
+    path.write_text(json.dumps({
+        "fps": FPS, "frames": n, "people": n_people, "shots": [[a, b] for a, b in shots],
+        "tracks": [{
+            **{k: t[k] for k in FACE_FIELDS},
+            "boxes": np.round(t["boxes"], 1).tolist(), "scores": np.round(t["scores"], 3).tolist(),
+        } for t in tracks],
+        **extra,
+    }))
+
+
+def load_faces(path):
+    f = json.loads(path.read_text())
+    if f["fps"] != FPS:
+        raise ValueError(f"{path.name} was made at {f['fps']} fps, not {FPS}")
+    tracks = []
+    for t in f["tracks"]:
+        t = {**t, "boxes": np.array(t["boxes"], float), "scores": np.array(t["scores"], float)}
+        t["smooth_scores"] = smooth(t["scores"])
+        tracks.append(t)
+    return f["frames"], [tuple(s) for s in f["shots"]], tracks, f["people"]
+
+
+# ---------- main ----------
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("run_dir")
+    ap.add_argument("--debug", action="store_true", help="also write debug.mp4 and timeline.png")
+    args = ap.parse_args()
+    run = Path(args.run_dir)
+    out = run / "lipsync"
+    out.mkdir(exist_ok=True)
+    torch.cuda.set_per_process_memory_fraction(GPU_FRACTION)
+    peaks, times, t0 = Peaks(), {}, time.perf_counter()
+
+    video = run / "input.mp4"
+    w, h, src_fps = probe(video)
+    turns = json.loads((run / "diarization.json").read_text())["turns"]
+    chunks = json.loads((run / "chunks.json").read_text())
+    if (run / "faces.json").exists():  # made at diarization (lipsync/faces.py) from the same video and vocals
+        s = time.perf_counter()
+        n, shots, tracks, n_people = load_faces(run / "faces.json")
+        times["faces_reused"] = time.perf_counter() - s
+    else:
+        n, shots, tracks, n_people = analyse(run, video, w, h, times)
+    dets = range(n)  # only its length is used below
 
     pieces, person_of = assign(turns, shots, tracks)
     ranges = speaking_ranges(chunks, pieces, shots, tracks, person_of)

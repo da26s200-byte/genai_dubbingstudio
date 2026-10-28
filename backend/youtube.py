@@ -1,6 +1,7 @@
-"""YouTube downloads for the studio (see pipeline_final.md). A link is downloaded first, into
-storage/_youtube/<fetch_id>/, and played in the UI like an upload, so the user can pick the portion with the
-real player. Creating a run from a fetch then moves the file into the run's folder.
+"""YouTube downloads for the studio (see pipeline_final.md). A link is first probed (title, length,
+thumbnail; nothing downloaded), so the user can pick the part of the video they want. Only that part is then
+downloaded, into storage/_youtube/<fetch_id>/. The UI then creates a run from the fetch straight away, which
+moves the file into the run's folder.
 
 Each fetch's state is saved as fetch.json next to its video, so a finished download survives a server restart.
 
@@ -8,6 +9,7 @@ Only youtube.com / youtu.be video links are accepted, and only the 11-character 
 the URL given to yt-dlp is rebuilt from it, so the server never fetches an address the user typed."""
 
 import json
+import os
 import re
 import shutil
 import threading
@@ -18,9 +20,13 @@ from urllib.parse import parse_qs, urlparse
 
 MIN_HEIGHT = 144
 MAX_HEIGHT = 720  # the highest resolution we download
-MAX_SECONDS = 60 * 60  # longest video accepted
+MAX_SECONDS = 60 * 60  # longest part downloaded at once
+MIN_SECONDS = 0.5  # shortest part
 STALE_SECONDS = 24 * 3600  # a fetch nobody used is deleted after this
 FETCH_ID = re.compile(r"^[0-9a-f]{32}$")
+# A part is fetched by ffmpeg straight from YouTube. The app's bundled ffmpeg is statically linked and crashes
+# (SIGSEGV) when it opens a URL, so parts use a dynamically linked one: YT_FFMPEG_BIN, else the one on PATH.
+NET_FFMPEG_BIN = os.environ.get("YT_FFMPEG_BIN") or shutil.which("ffmpeg")
 ACTIVE = ("checking", "downloading")
 
 HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be", "www.youtu.be"}
@@ -91,35 +97,84 @@ def _wipe_files(fetch_id: str):
             shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
 
 
-def start(url: str, height: int, ffmpeg_bin: str) -> dict:
-    """Check the link, then fetch the video in the background. Returns the record to poll. ValueError for a
-    bad link or resolution."""
+def _yt_dlp():
+    try:
+        import yt_dlp
+    except ImportError:
+        raise RuntimeError("yt-dlp isn't installed on the server (pip install yt-dlp)")
+    return yt_dlp
+
+
+def _extract(yt_dlp, link: str, **opts) -> dict:
+    """The video's info, without downloading it. RuntimeError for a live stream or one without a length."""
+    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True, "socket_timeout": 30,
+                           **opts}) as ydl:
+        info = ydl.extract_info(link, download=False)
+    if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming"):
+        raise RuntimeError("live streams can't be downloaded")
+    if not info.get("duration"):
+        raise RuntimeError("couldn't read the video's length")
+    return info
+
+
+def probe(url: str) -> dict:
+    """Title, length and thumbnail of a link, so the user can pick the part to download. ValueError for a bad
+    link or a video that can't be downloaded; RuntimeError if yt-dlp is missing."""
+    link = video_url(url)
+    yt_dlp = _yt_dlp()
+    try:
+        info = _extract(yt_dlp, link)
+    except (RuntimeError, yt_dlp.utils.DownloadError) as exc:
+        raise ValueError(_clean(exc))
+    return {"url": link, "title": info.get("title") or "YouTube video", "duration": info["duration"],
+            "thumbnail": info.get("thumbnail"), "uploader": info.get("uploader"), "max_seconds": MAX_SECONDS}
+
+
+def start(url: str, height: int, ffmpeg_bin: str, start_s: float | None = None,
+          end_s: float | None = None) -> dict:
+    """Check the link, then fetch the video, or only start_s..end_s of it (seconds; a missing end means to the
+    end), in the background. Returns the record to poll. ValueError for a bad link, resolution or part."""
     link = video_url(url)
     if not MIN_HEIGHT <= height <= MAX_HEIGHT:
         raise ValueError(f"resolution must be between {MIN_HEIGHT}p and {MAX_HEIGHT}p")
+    start_s = max(start_s or 0.0, 0.0)
+    if end_s is not None:
+        if end_s - start_s < MIN_SECONDS:
+            raise ValueError("the end must be at least 0.5 s after the start")
+        if end_s - start_s > MAX_SECONDS:
+            raise ValueError(f"at most {MAX_SECONDS // 60} min can be downloaded at once")
     _delete_stale()
 
     fetch_id = uuid.uuid4().hex
     _dir(fetch_id).mkdir()
     _set(fetch_id, fetch_id=fetch_id, url=link, height=height, status="checking", title=None, duration=None,
-         percent=0, error=None, created=time.time())
-    threading.Thread(target=_fetch, args=(fetch_id, link, height, ffmpeg_bin), daemon=True).start()
+         section=None, percent=0, error=None, created=time.time())
+    threading.Thread(target=_fetch, args=(fetch_id, link, height, ffmpeg_bin, start_s, end_s), daemon=True).start()
     return fetches[fetch_id]
 
 
-def _fetch(fetch_id: str, link: str, height: int, ffmpeg_bin: str):
+def _fetch(fetch_id: str, link: str, height: int, ffmpeg_bin: str, start_s: float, end_s: float | None):
     try:
-        try:
-            import yt_dlp
-        except ImportError:
-            raise RuntimeError("yt-dlp isn't installed on the server (pip install yt-dlp)")
+        yt_dlp = _yt_dlp()
+        fmt = f"bv*[height<={height}]+ba/b[height<={height}]"
+        info = _extract(yt_dlp, link, format=fmt)
+        duration = info["duration"]
+        stop = duration if end_s is None else min(end_s, duration)
+        if stop - start_s < MIN_SECONDS:
+            raise RuntimeError(f"the video is only {duration} s long; pick a part inside it")
+        section = [round(start_s, 3), round(stop, 3)] if start_s > 0 or stop < duration else None
+        length = stop - start_s
+        if length > MAX_SECONDS:
+            raise RuntimeError(f"that's {length / 60:.0f} min; at most {MAX_SECONDS // 60} min can be downloaded"
+                               " at once, so pick a shorter part")
 
-        streams = {"n": 1, "done": 0}
+        # video and audio come as separate downloads, except for a part: ffmpeg fetches and cuts both at once
+        streams = {"n": 1 if section else len(info.get("requested_formats") or [1]), "done": 0}
 
         def hook(d):
             if fetches.get(fetch_id, {}).get("status") == "discarded":
                 raise Cancelled()
-            # video and audio come as separate downloads, each counted from 0 to 100
+            # each stream is counted from 0 to 100; ffmpeg (a part) only reports when it's finished
             total = d.get("total_bytes") or d.get("total_bytes_estimate")
             frac = 0.0
             if d["status"] == "finished":
@@ -132,7 +187,7 @@ def _fetch(fetch_id: str, link: str, height: int, ffmpeg_bin: str):
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
-            "format": f"bv*[height<={height}]+ba/b[height<={height}]",
+            "format": fmt,
             "merge_output_format": "mp4",
             "outtmpl": str(_dir(fetch_id) / "video.%(ext)s"),
             "ffmpeg_location": ffmpeg_bin,
@@ -140,18 +195,21 @@ def _fetch(fetch_id: str, link: str, height: int, ffmpeg_bin: str):
             "socket_timeout": 30,
             "retries": 3,
         }
+        if section:  # only this part is fetched (ffmpeg seeks into the stream), re-encoded for an exact cut
+            if not NET_FFMPEG_BIN:
+                raise RuntimeError("downloading a part needs a system ffmpeg (apt install ffmpeg, or set"
+                                   " YT_FFMPEG_BIN); the bundled one can't read from the web")
+            opts["download_ranges"] = yt_dlp.utils.download_range_func(None, [tuple(section)])
+            opts["force_keyframes_at_cuts"] = True
+            opts["ffmpeg_location"] = NET_FFMPEG_BIN
+            # yt-dlp checks for ffmpeg before a part without looking at ffmpeg_location, only at this context
+            # variable (set by its CLI) or PATH. Threads start with a fresh context, so this only affects this
+            # download.
+            from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
+            FFmpegPostProcessor._ffmpeg_location.set(NET_FFMPEG_BIN)
+        _set(fetch_id, status="downloading", title=info.get("title") or "YouTube video", duration=duration,
+             section=section, height_got=info.get("height"))
         with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(link, download=False)
-            if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming"):
-                raise RuntimeError("live streams can't be downloaded")
-            duration = info.get("duration")
-            if not duration:
-                raise RuntimeError("couldn't read the video's length")
-            if duration > MAX_SECONDS:
-                raise RuntimeError(f"the video is {duration / 60:.0f} min long; the limit is {MAX_SECONDS // 60} min")
-            streams["n"] = len(info.get("requested_formats") or [1])
-            _set(fetch_id, status="downloading", title=info.get("title") or "YouTube video", duration=duration,
-                 height_got=info.get("height"))
             ydl.download([link])
 
         files = [p for p in _dir(fetch_id).glob("video.*") if p.suffix == ".mp4"]

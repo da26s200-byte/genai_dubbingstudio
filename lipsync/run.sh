@@ -1,5 +1,6 @@
 #!/bin/bash
 # Run one lip-sync step for one run, with a hard RAM cap and only a free GPU.
+#   lipsync/run.sh faces <run dir> [video name]    (at diarization, see faces.py)
 #   lipsync/run.sh prepass <run dir> [--debug]
 #   lipsync/run.sh worker <run dir> [--only 0,3]
 #   lipsync/run.sh syncscore <run dir>

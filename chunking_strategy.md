@@ -3,7 +3,7 @@
 How diarized speaker turns are cut into chunks for ASR. The ASR model can't take audio of 25 s or longer, so every chunk must stay under that.
 
 - Code: [backend/diarization.py](backend/diarization.py) (`build_chunks` and helpers)
-- Pipeline context: [pipeline.md](pipeline.md), stage 5
+- Pipeline context: [pipeline_final.md](pipeline_final.md#pauses-and-asr-chunking)
 
 _Last updated: 2026-10-21 (v4: global split into the fewest chunks, runs break at 4 s gaps)_
 

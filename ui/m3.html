@@ -465,6 +465,41 @@
   .yt-row input[type=url] { flex: 1 1 100%; min-width: 0; }
   .yt-row select { flex: 1; }
   .yt-row .btn { height: 52px; flex: 1; background: var(--md-tertiary); color: var(--md-surface); }
+  .yt-row .btn.small { height: 52px; flex: 0 0 auto; background: var(--md-secondary-container); color: var(--md-on-secondary-container); }
+  .yt-info { display: grid; gap: 12px; }
+  .yt-head { display: grid; grid-template-columns: 160px minmax(0, 1fr); gap: 14px; align-items: center; }
+  .yt-thumb { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: var(--shape-m); background: var(--md-surface-container-highest); }
+  .yt-title { font-weight: 700; overflow-wrap: anywhere; }
+  .yt-meta { margin-top: 4px; color: var(--md-on-surface-variant); font-size: 0.86rem; }
+  .yt-info input[type=text] {
+    width: 100%; height: 52px; padding: 0 16px; border: none; border-radius: var(--shape-m) var(--shape-m) var(--shape-xs) var(--shape-xs);
+    background: var(--md-surface-container-highest); color: var(--md-on-surface);
+    box-shadow: inset 0 -1px 0 var(--md-on-surface-variant); outline: none;
+  }
+  .yt-info input[type=text]:focus { box-shadow: inset 0 -3px 0 var(--md-primary); }
+  /* two range inputs stacked on the same track as the upload's portion bar; only their thumbs take the pointer.
+     The thumbs are M3 bar handles, with a gap cut into the track around them */
+  .yt-slider { position: relative; height: 28px; }
+  .yt-slider .range-track { position: absolute; left: 2px; right: 2px; top: 6px; margin: 0; cursor: default; }
+  .yt-slider .range-sel { transition: none; }
+  .yt-slider input[type=range] {
+    position: absolute; inset: 0; width: 100%; height: 28px; margin: 0; background: none;
+    -webkit-appearance: none; appearance: none; pointer-events: none; outline: none;
+  }
+  .yt-slider input[type=range]::-webkit-slider-runnable-track { height: 28px; background: none; }
+  .yt-slider input[type=range]::-moz-range-track { background: none; }
+  .yt-slider input[type=range]::-webkit-slider-thumb {
+    -webkit-appearance: none; pointer-events: auto; width: 4px; height: 28px; border-radius: 2px; cursor: grab;
+    background: var(--md-primary); box-shadow: 0 0 0 4px var(--md-surface-container);
+    transition: width 0.2s var(--emph);
+  }
+  .yt-slider input[type=range]::-moz-range-thumb {
+    pointer-events: auto; width: 4px; height: 28px; border: none; border-radius: 2px; cursor: grab;
+    background: var(--md-primary); box-shadow: 0 0 0 4px var(--md-surface-container);
+  }
+  .yt-slider input[type=range]:active::-webkit-slider-thumb { width: 2px; cursor: grabbing; }
+  .yt-slider input[type=range]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px var(--md-surface-container), 0 0 0 6px var(--md-primary); }
+  #ytLength { font-weight: 700; color: var(--md-on-surface); }
   .yt-note { margin: 0; color: var(--md-on-surface-variant); font-size: 0.84rem; }
   .yt-note.bad { color: var(--md-error); font-weight: 600; }
 
@@ -630,6 +665,25 @@
   .speed.s2 { background: var(--md-warning-container); color: var(--md-warning); }
   .speed.s3 { background: var(--md-error-container); color: var(--md-on-error-container); }
   .seg.fresh-dub .seg-dub { animation: arrive 1.4s var(--emph); }
+  .edit-btn {
+    border: none; background: transparent; color: var(--md-on-surface-variant); width: 26px; height: 26px; padding: 0; margin-left: 4px;
+    border-radius: 50%; cursor: pointer; vertical-align: middle; opacity: 0.55; transition: opacity 0.2s, background 0.2s;
+  }
+  .edit-btn .msi { font-size: 16px; }
+  .edit-btn:hover { opacity: 1; background: var(--md-surface-container-highest); }
+  .seg-list.busy .edit-btn { display: none; }
+  .seg-editor { display: grid; gap: 6px; }
+  .seg-editor textarea {
+    width: 100%; resize: vertical; min-height: 64px; padding: 8px 10px; border: none; outline: none; border-radius: var(--shape-s);
+    background: var(--md-surface-container-lowest); color: var(--md-on-surface); box-shadow: inset 0 -2px 0 var(--md-outline-variant);
+    font-size: 0.95rem; line-height: 1.5; font-style: normal; font-weight: 400;
+  }
+  .seg-editor textarea:focus { box-shadow: inset 0 -3px 0 var(--md-primary); }
+  .seg-editor .row { display: flex; gap: 8px; justify-content: flex-end; }
+  .seg-edit { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 0.8rem; color: var(--md-on-surface-variant); }
+  .seg-edit .tag { height: 22px; display: inline-flex; align-items: center; padding: 0 8px; border-radius: var(--shape-xs); background: var(--md-primary-container); color: var(--md-on-primary-container); font-weight: 700; }
+  .seg-edit .tag.warn { background: var(--md-warning-container); color: var(--md-warning); }
+  .seg-edit .btn { margin-left: auto; }
   @keyframes arrive { 0% { background: var(--md-tertiary-container); } 100% { background: transparent; } }
   .skel { display: grid; gap: 7px; padding: 3px 0; }
   .skel span {
@@ -695,6 +749,9 @@
     #newBtn { width: 48px; padding: 0; }
     .run-head { flex-direction: column; align-items: flex-start; }
   }
+  /* Debug off (the default): no explainer hints, translation-check details, prompt editor or fitting details */
+  :root:not([data-debug="on"]) :is(.hint:not(#prepHint):not(#promptMsg), .dbg, .seg-review, #promptBtn) { display: none !important; }
+  #debugBtn[aria-pressed="false"] { opacity: 0.55; }
 </style>
 </head>
 <body>
@@ -714,6 +771,7 @@
       <button type="button" role="menuitemradio" aria-checked="false" data-scheme="rose" style="--sa: #984061; --sb: #7c5635; --sc: #ffd9e2"><i class="sw"></i>Rose<span class="msi chk">check</span></button>
       </div>
     </div>
+    <button id="debugBtn" class="theme-btn" type="button" aria-label="Toggle debug details" title="Debug details"><span class="msi">bug_report</span></button>
     <button id="themeBtn" class="theme-btn" type="button" aria-label="Toggle light/dark mode"><span class="msi">dark_mode</span></button>
     <button id="newBtn" class="btn primary" type="button"><span class="msi">add</span><span class="lbl">New video</span></button>
   </header>
@@ -742,14 +800,38 @@
           <h3><span class="badge"><span class="msi fill">smart_display</span></span>Or paste a YouTube link</h3>
           <div class="yt-row">
             <input type="url" id="ytUrl" placeholder="https://www.youtube.com/watch?v=…">
-            <select id="ytHeight" aria-label="Resolution">
-              <option value="720">720p</option><option value="480">480p</option><option value="360">360p</option>
-              <option value="240">240p</option><option value="144">144p</option>
-            </select>
-            <button type="button" class="btn" id="ytFetch">Download</button>
+            <button type="button" class="btn" id="ytCheck">Check link</button>
+          </div>
+          <div class="yt-info" id="ytInfo" hidden>
+            <div class="yt-head">
+              <img class="yt-thumb" id="ytThumb" alt="">
+              <div>
+                <div class="yt-title" id="ytTitle"></div>
+                <div class="yt-meta" id="ytMeta"></div>
+              </div>
+            </div>
+            <div class="range-inputs">
+              <label>From (m:ss)<input type="text" id="ytStart" inputmode="decimal" placeholder="0:00"></label>
+              <label>To (m:ss)<input type="text" id="ytEnd" inputmode="decimal"></label>
+            </div>
+            <div class="yt-slider">
+              <div class="range-track"><div class="range-sel" id="ytSel"></div></div>
+              <input type="range" id="ytStartSlider" min="0" step="1" aria-label="Start of the part">
+              <input type="range" id="ytEndSlider" min="0" step="1" aria-label="End of the part">
+            </div>
+            <div class="range-info"><span>0:00</span><span id="ytLength"></span><span id="ytDurLabel"></span></div>
+            <div class="yt-row">
+              <select id="ytLang" aria-label="Spoken language"><option value="">Spoken language…</option></select>
+              <select id="ytHeight" aria-label="Resolution">
+                <option value="720">720p</option><option value="480">480p</option><option value="360">360p</option>
+                <option value="240">240p</option><option value="144">144p</option>
+              </select>
+              <button type="button" class="btn small" id="ytWhole">Whole video</button>
+              <button type="button" class="btn" id="ytFetch">Download &amp; start</button>
+            </div>
           </div>
           <div class="upload-progress" id="ytProgress" hidden><div></div></div>
-          <p class="yt-note" id="ytNote">Up to 720p and 60 minutes. The video is downloaded first, so you can pick the portion on the player.</p>
+          <p class="yt-note" id="ytNote">Up to 720p. Check the link to see its length, then pick the part to download (at most 60 minutes).</p>
         </div>
         </div>
 
@@ -873,6 +955,21 @@ const $ = id => document.getElementById(id);
   paint();
 })();
 
+// Debug details: hidden unless switched on with the top-bar button
+(() => {
+  const root = document.documentElement;
+  let saved = null;
+  try { saved = localStorage.getItem('debug'); } catch (e) {}
+  root.dataset.debug = saved === 'on' ? 'on' : 'off';
+  const paint = () => { $('debugBtn').setAttribute('aria-pressed', root.dataset.debug === 'on'); };
+  $('debugBtn').onclick = () => {
+    root.dataset.debug = root.dataset.debug === 'on' ? 'off' : 'on';
+    try { localStorage.setItem('debug', root.dataset.debug); } catch (e) {}
+    paint();
+  };
+  paint();
+})();
+
 // Colour scheme: picked from the palette menu in the top bar, remembered per browser
 (() => {
   const root = document.documentElement;
@@ -900,7 +997,7 @@ const $ = id => document.getElementById(id);
 })();
 
 // Statuses while the server runs a step in the background (polled until another comes)
-const RUNNING = ['uploaded', 'trimming', 'extracting_audio', 'separating', 'diarizing', 'chunking', 'transcribing', 'translating', 'reviewing', 'synthesizing', 'dubbing', 'lipsync_queued', 'lipsync_analysing', 'lipsyncing'];
+const RUNNING = ['uploaded', 'trimming', 'extracting_audio', 'separating', 'diarizing', 'chunking', 'transcribing', 'translating', 'reviewing', 'synthesizing', 'dubbing', 'lipsync_queued', 'lipsync_analysing', 'lipsyncing', 'refreshing'];
 // Steps before the segments exist, in order
 const PREP = [
   ['uploaded', 'Upload received'],
@@ -968,6 +1065,7 @@ function stepStates(rec) {
   let at = NEXT_STEP[rec.stage] ?? 1;
   if (rec.stage === 'dubbed' && run !== 'waiting') at = 4;
   if (rec.status === 'reviewing') at = 3;  // the check belongs to the Translate step
+  if (rec.status === 'refreshing' && rec.stage !== 'dubbed') at = 3;  // an edited segment translated again
   return [0, 1, 2, 3, 4].map(i =>
     i < at ? 'done' : i > at ? 'todo' : rec.legacy && run === 'waiting' ? 'todo' : run);
 }
@@ -1006,6 +1104,7 @@ function pillFor(r) {
   if (r.status === 'dubbing') return ['busy', 'Mixing dub', true];
   if (r.status === 'lipsync_queued') return ['busy', 'Waiting for GPU', true];
   if (r.status === 'lipsync_analysing' || r.status === 'lipsyncing') return ['busy', 'Lip-syncing', true];
+  if (r.status === 'refreshing') return ['busy', 'Updating a segment', true];
   if (r.stage === 'dubbed') return ['ok', r.lipsync ? 'Lip-synced' : 'Dubbed'];
   if (RUNNING.includes(r.status)) return ['busy', 'Processing', true];
   if (r.stage === 'translated') return ['ok', 'Translated'];
@@ -1079,7 +1178,6 @@ let dubStrategies = [];  // [{key, description}] from /v2/dub-strategies
 const rangeStart = $('rangeStart');
 const rangeEnd = $('rangeEnd');
 let pickedFile = null;
-let pickedFetch = null;  // a finished YouTube download waiting to become a run
 let previewUrl = null;
 
 fetch('/languages')
@@ -1090,6 +1188,7 @@ fetch('/languages')
       opt.value = code;
       opt.textContent = name;
       langSelect.appendChild(opt);
+      $('ytLang').add(new Option(name, code));
     }
     targetLangs = langs.translation;
     if (current && current.stage) renderAction(current);
@@ -1126,7 +1225,7 @@ function showUploadView() {
 
 function pickFile(file) {
   if (!file) return;
-  discardFetch();
+  cancelYt();
   pickedFile = file;
   if (previewUrl) URL.revokeObjectURL(previewUrl);
   previewUrl = URL.createObjectURL(file);
@@ -1142,32 +1241,149 @@ function pickFile(file) {
   refreshForm();
 }
 
-// --- YouTube: download first, then preview it like an upload ---
+// --- YouTube: check the link, pick a part, download only that, then preview it like an upload ---
 
 let ytPoll = 0;
+let ytChecked = null;  // {url, title, duration, thumbnail, uploader, max_seconds} of the checked link
+const YT_NOTE = 'Up to 720p. Check the link to see its length, then pick the part to download (at most 60 minutes). The run starts as soon as it\'s downloaded.';
 
 function ytNote(text, bad) {
   $('ytNote').textContent = text;
   $('ytNote').classList.toggle('bad', !!bad);
 }
 
-function discardFetch() {
+// stops waiting on a YouTube download; the polling loop then discards it
+function cancelYt() {
   ytPoll++;
-  if (pickedFetch) fetch(`/v2/youtube/${pickedFetch.fetch_id}`, { method: 'DELETE' }).catch(() => {});
-  pickedFetch = null;
 }
 
+// 75 → "1:15", 3725 → "1:02:05"
+function fmtClock(t) {
+  t = Math.round(t);
+  const h = Math.floor(t / 3600), m = Math.floor(t / 60) % 60, s = String(t % 60).padStart(2, '0');
+  return h ? `${h}:${String(m).padStart(2, '0')}:${s}` : `${m}:${s}`;
+}
+
+// "1:02:05", "1:15" or "75.5" → seconds; NaN if it isn't a time
+function parseClock(text) {
+  const parts = text.trim().split(':');
+  if (parts.length > 3 || parts.some(p => !/^\d+(\.\d+)?$/.test(p))) return NaN;
+  return parts.reduce((acc, p) => acc * 60 + Number(p), 0);
+}
+
+// {start, end} of the part to download, null for the whole video, or an error message
+function ytSection() {
+  const d = ytChecked.duration;
+  const start = parseClock($('ytStart').value || '0');
+  const end = parseClock($('ytEnd').value || String(d));
+  if (isNaN(start) || isNaN(end)) return 'Write times like 1:15 or 1:02:05.';
+  if (end > d + 0.5) return `The video is only ${fmtClock(d)} long.`;
+  if (end - start < 0.5) return 'The end must be after the start.';
+  if (end - start > ytChecked.max_seconds) return `At most ${ytChecked.max_seconds / 60} minutes can be downloaded at once.`;
+  return start <= 0 && end >= d ? null : { start, end: Math.min(end, d) };
+}
+
+function refreshYt() {
+  const d = ytChecked.duration;
+  const sec = ytSection();
+  const bad = typeof sec === 'string';
+  const { start, end } = sec && !bad ? sec : { start: 0, end: d };
+  $('ytSel').style.left = `${100 * start / d}%`;
+  $('ytSel').style.width = bad ? '0' : `${100 * (end - start) / d}%`;
+  if (!bad) {  // typed times move the handles too
+    $('ytStartSlider').value = start;
+    $('ytEndSlider').value = end;
+    // near the end the start handle goes on top, so two handles at the end can still be pulled apart
+    $('ytStartSlider').style.zIndex = start > d / 2 ? 2 : '';
+  }
+  $('ytLength').textContent = bad ? '' : fmtClock(end - start);
+  $('ytFetch').disabled = bad || !$('ytLang').value || $('ytCheck').disabled;  // not while downloading
+  if (bad) ytNote(sec, true);
+  else if (!$('ytLang').value) ytNote('Pick the spoken language.');
+  else if (sec) ytNote(`Downloads ${fmtClock(end - start)}: ${fmtClock(start)} to ${fmtClock(end)} of ${fmtClock(d)}.`);
+  else ytNote(`Downloads the whole video (${fmtClock(d)}).`);
+}
+
+$('ytStart').addEventListener('input', refreshYt);
+$('ytLang').addEventListener('change', refreshYt);
+$('ytEnd').addEventListener('input', refreshYt);
+// dragging a handle keeps the part at least 1 s and at most max_seconds long, pushing the other handle if needed
+function slideYt(moved) {
+  const d = ytChecked.duration, max = ytChecked.max_seconds;
+  let start = Number($('ytStartSlider').value), end = Number($('ytEndSlider').value);
+  if (moved === 'start') {
+    start = Math.min(start, d - 1);
+    end = Math.min(Math.max(end, start + 1), start + max);
+  } else {
+    end = Math.max(end, 1);
+    start = Math.max(Math.min(start, end - 1), end - max);
+  }
+  $('ytStart').value = fmtClock(start);
+  $('ytEnd').value = fmtClock(end);
+  refreshYt();
+}
+
+$('ytStartSlider').addEventListener('input', () => slideYt('start'));
+$('ytEndSlider').addEventListener('input', () => slideYt('end'));
+$('ytWhole').addEventListener('click', () => {
+  $('ytStart').value = '0:00';
+  $('ytEnd').value = fmtClock(ytChecked.duration);
+  refreshYt();
+});
+$('ytUrl').addEventListener('input', () => {  // a new link needs a new check
+  if ($('ytCheck').disabled) return;  // checking or downloading
+  ytChecked = null;
+  $('ytInfo').hidden = true;
+  ytNote(YT_NOTE);
+});
+$('ytUrl').addEventListener('keydown', e => { if (e.key === 'Enter') $('ytCheck').click(); });
+
+$('ytCheck').addEventListener('click', async () => {
+  const btn = $('ytCheck');
+  btn.disabled = true;
+  ytChecked = null;
+  $('ytInfo').hidden = true;
+  ytNote('Checking the link…');
+  try {
+    const res = await fetch('/v2/youtube/info', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: $('ytUrl').value.trim() }),
+    });
+    const info = await readJson(res);
+    if (!res.ok) throw new Error(info.detail || res.statusText);
+    ytChecked = info;
+    $('ytThumb').hidden = !info.thumbnail;
+    $('ytThumb').src = info.thumbnail || '';
+    $('ytTitle').textContent = info.title;
+    $('ytMeta').textContent = [fmtClock(info.duration), info.uploader].filter(Boolean).join(' · ');
+    $('ytStartSlider').max = $('ytEndSlider').max = info.duration;
+    $('ytDurLabel').textContent = fmtClock(info.duration);
+    $('ytStart').value = '0:00';
+    $('ytEnd').value = fmtClock(Math.min(info.duration, info.max_seconds));
+    $('ytInfo').hidden = false;
+    refreshYt();
+  } catch (err) {
+    ytNote(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 $('ytFetch').addEventListener('click', async () => {
+  const sec = ytSection();
+  const language = $('ytLang').value;
+  if (typeof sec === 'string' || !language) return;
   const btn = $('ytFetch');
   const token = ++ytPoll;
-  btn.disabled = true;
+  btn.disabled = $('ytCheck').disabled = true;
   $('ytProgress').hidden = true;
-  ytNote('Checking the link…');
+  ytNote('Starting the download…');
   try {
     const res = await fetch('/v2/youtube', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url: $('ytUrl').value.trim(), height: Number($('ytHeight').value) }),
+      body: JSON.stringify({ url: ytChecked.url, height: Number($('ytHeight').value), ...(sec || {}) }),
     });
     let rec = await readJson(res);
     if (!res.ok) throw new Error(rec.detail || res.statusText);
@@ -1175,7 +1391,10 @@ $('ytFetch').addEventListener('click', async () => {
     bar.hidden = false;
     while (token === ytPoll && rec.status !== 'ready' && rec.status !== 'error') {
       bar.firstElementChild.style.width = `${rec.percent || 0}%`;
-      ytNote(rec.status === 'downloading' ? `Downloading "${rec.title}"… ${Math.round(rec.percent || 0)}%` : 'Checking the link…');
+      bar.hidden = !!rec.section;  // a part is fetched and cut by ffmpeg, which only reports when it's done
+      ytNote(rec.status !== 'downloading' ? 'Checking the link…'
+        : rec.section ? `Downloading and cutting ${fmtClock(rec.section[0])} to ${fmtClock(rec.section[1])} of "${rec.title}"…`
+        : `Downloading "${rec.title}"… ${Math.round(rec.percent || 0)}%`);
       await new Promise(r => setTimeout(r, 1000));
       if (token !== ytPoll) break;
       const r2 = await fetch(`/v2/youtube/${rec.fetch_id}`);
@@ -1189,31 +1408,34 @@ $('ytFetch').addEventListener('click', async () => {
     }
     bar.hidden = true;
     if (rec.status === 'error') { ytNote(rec.error || 'The download failed.', true); return; }
-    pickYoutube(rec);
+    await startYoutubeRun(rec, language);
   } catch (err) {
     $('ytProgress').hidden = true;
     ytNote(err.message, true);
   } finally {
-    btn.disabled = false;
+    $('ytCheck').disabled = false;
+    btn.disabled = !!ytChecked && (typeof ytSection() === 'string' || !$('ytLang').value);
   }
 });
 
-function pickYoutube(rec) {
-  pickedFile = null;
-  pickedFetch = rec;
-  if (previewUrl) URL.revokeObjectURL(previewUrl);
-  previewUrl = null;
-  previewVideo.src = `/v2/youtube/${rec.fetch_id}/video`;
-  $('fileName').textContent = rec.title;
-  rangeStart.value = 0;
-  rangeEnd.value = '';
-  $('drop').hidden = true;
-  $('ytBox').hidden = true;
-  $('uploadForm').hidden = false;
-  $('uploadProgress').hidden = true;
-  $('uploadBtn').textContent = 'Start & diarize';
-  ytNote('Up to 720p and 60 minutes. The video is downloaded first, so you can pick the portion on the player.');
-  refreshForm();
+// a finished download goes straight into a new run: the part was already picked before downloading
+async function startYoutubeRun(rec, language) {
+  ytNote(`Starting the run for "${rec.title}"…`);
+  const form = new FormData();
+  form.append('fetch_id', rec.fetch_id);
+  form.append('language', language);
+  const res = await fetch('/v2/runs', { method: 'POST', body: form });
+  const run = await readJson(res);
+  if (!res.ok) {
+    fetch(`/v2/youtube/${rec.fetch_id}`, { method: 'DELETE' }).catch(() => {});
+    throw new Error('Could not start the run: ' + (run.detail || res.statusText));
+  }
+  ytChecked = null;
+  $('ytInfo').hidden = true;
+  $('ytUrl').value = '';
+  ytNote(YT_NOTE);
+  showRecord(run);
+  refreshRuns();
 }
 
 fileInput.addEventListener('change', () => pickFile(fileInput.files[0]));
@@ -1227,15 +1449,6 @@ drop.addEventListener('drop', e => {
   pickFile(file);
 });
 $('otherFile').addEventListener('click', () => {
-  if (pickedFetch) {  // back to the choice of file or link
-    discardFetch();
-    previewVideo.removeAttribute('src');
-    previewVideo.load();
-    $('uploadForm').hidden = true;
-    $('drop').hidden = false;
-    $('ytBox').hidden = false;
-    return;
-  }
   fileInput.value = '';
   fileInput.click();
 });
@@ -1267,7 +1480,7 @@ function refreshForm() {
     $('rangeSel').style.width = `${Math.max(0, (b - a) / dur) * 100}%`;
     $('rangeSel').style.opacity = r === false ? 0.25 : 0.85;
   }
-  $('uploadBtn').disabled = !(pickedFile || pickedFetch) || !langSelect.value || r === false;
+  $('uploadBtn').disabled = !pickedFile || !langSelect.value || r === false;
 }
 
 previewVideo.addEventListener('loadedmetadata', () => {
@@ -1297,10 +1510,9 @@ $('rangeAll').addEventListener('click', () => {
 // XMLHttpRequest rather than fetch, for upload progress
 $('uploadBtn').addEventListener('click', () => {
   const range = selectedRange();
-  if (!(pickedFile || pickedFetch) || range === false) return;
+  if (!pickedFile || range === false) return;
   const form = new FormData();
-  if (pickedFile) form.append('file', pickedFile);
-  else form.append('fetch_id', pickedFetch.fetch_id);
+  form.append('file', pickedFile);
   form.append('language', langSelect.value);
   if (range) {
     form.append('range_start', range.start);
@@ -1310,7 +1522,7 @@ $('uploadBtn').addEventListener('click', () => {
   const btn = $('uploadBtn');
   const bar = $('uploadProgress');
   btn.disabled = true;
-  btn.textContent = pickedFile ? 'Uploading…' : 'Starting…';
+  btn.textContent = 'Uploading…';
   bar.hidden = false;
   bar.firstElementChild.style.width = '0';
 
@@ -1322,7 +1534,7 @@ $('uploadBtn').addEventListener('click', () => {
     bar.firstElementChild.style.width = `${pct}%`;
     btn.textContent = `Uploading… ${pct}%`;
   });
-  const done = () => { btn.textContent = pickedFile ? 'Upload & diarize' : 'Start & diarize'; refreshForm(); };
+  const done = () => { btn.textContent = 'Upload & diarize'; refreshForm(); };
   xhr.addEventListener('load', () => {
     done();
     let rec;
@@ -1334,7 +1546,6 @@ $('uploadBtn').addEventListener('click', () => {
     previewVideo.removeAttribute('src');
     previewVideo.load();
     pickedFile = null;
-    pickedFetch = null;  // the server moved the download into the run
     fileInput.value = '';
     $('uploadForm').hidden = true;
     $('drop').hidden = false;
@@ -1433,12 +1644,33 @@ async function poll(runId) {
 const dubAudio = $('dubAudio');
 const modeButtons = document.querySelectorAll('#audioSwitch button');
 let audioMode = 'original';
-// A lip-synced video carries the dub as its own sound, so there the video stays muted and either the dub or the
-// original track plays from the audio element; otherwise only Dubbed mode uses it.
-let videoLipsynced = false;
 let dubUrl = null;
-let originalUrl = null;
-const extAudio = () => videoLipsynced || audioMode === 'dubbed';
+const extAudio = () => audioMode === 'dubbed';
+
+// Once lip-synced, Dubbed mode shows the lip-synced video and Original mode the original one
+let originalSrc = null;
+let lipsyncSrc = null;
+let swapToken = 0;
+
+// Points the player at the mode's video; with carry, a swap keeps the position, speed and play state
+function showVideo(carry) {
+  const src = lipsyncSrc && audioMode === 'dubbed' ? lipsyncSrc : originalSrc;
+  if (!src || runVideo.dataset.src === src) return;
+  const at = runVideo.currentTime;
+  const rate = runVideo.playbackRate;
+  const playing = !runVideo.paused;
+  const token = ++swapToken;
+  dubAudio.pause();
+  runVideo.src = src;
+  runVideo.dataset.src = src;
+  if (!carry || !(at > 0 || playing)) return;
+  runVideo.addEventListener('loadedmetadata', () => {
+    if (token !== swapToken) return;  // switched again before this one loaded
+    runVideo.currentTime = Math.min(at, runVideo.duration || at);
+    runVideo.playbackRate = rate;
+    if (playing) runVideo.play().catch(() => {});
+  }, { once: true });
+}
 
 function syncDub(force) {
   if (!extAudio()) return;
@@ -1454,10 +1686,10 @@ function playDub() {
 function setAudioMode(mode) {
   audioMode = mode;
   for (const b of modeButtons) b.classList.toggle('on', b.dataset.mode === mode);
-  const url = videoLipsynced && mode === 'original' ? originalUrl : dubUrl;
-  if (url && dubAudio.dataset.src !== url) {
-    dubAudio.src = url;
-    dubAudio.dataset.src = url;
+  showVideo(true);
+  if (dubUrl && dubAudio.dataset.src !== dubUrl) {
+    dubAudio.src = dubUrl;
+    dubAudio.dataset.src = dubUrl;
   }
   if (extAudio()) {
     runVideo.muted = true;
@@ -1471,12 +1703,16 @@ function setAudioMode(mode) {
 }
 
 // shows the switch once a run has a dub; a new dub (dubbed again) gets a fresh URL
+// Cache key of the dub's or the lip-sync's files: its timing, and the count of segment refreshes (which
+// rewrite them in place)
+function fileVersion(rec, what) {
+  return encodeURIComponent(`${rec.timings && rec.timings[what]}-${rec.refreshes || 0}`);
+}
+
 function useDub(rec) {
-  const url = rec.dubbed_audio_url ? `${rec.dubbed_audio_url}?v=${encodeURIComponent(rec.timings && rec.timings.dub)}` : null;
+  const url = rec.dubbed_audio_url ? `${rec.dubbed_audio_url}?v=${fileVersion(rec, 'dub')}` : null;
   $('audioSwitch').hidden = !url;
   dubUrl = url;
-  originalUrl = rec.input_url;
-  videoLipsynced = !!(url && rec.lipsync_video_url);
   if (!url) {
     if (dubAudio.dataset.src) {
       setAudioMode('original');
@@ -1528,8 +1764,7 @@ function render(rec) {
   dl.hidden = !videoUrl;
   if (videoUrl) {
     const busy = RUNNING.includes(rec.status);
-    const version = rec.timings && (lipsynced ? rec.timings.lipsync : rec.timings.dub);
-    dl.href = `${videoUrl}?v=${encodeURIComponent(version)}`;
+    dl.href = `${videoUrl}?v=${fileVersion(rec, lipsynced ? 'lipsync' : 'dub')}`;
     dl.download = `${(rec.name || rec.run_id).replace(/\.[^.]+$/, '')}_${rec.target_language || 'dubbed'}${lipsynced ? '_lipsynced' : ''}.mp4`;
     dl.innerHTML = `<span class="msi">download</span>${lipsynced ? 'Lip-synced MP4' : 'Dubbed MP4'}`;
     dl.setAttribute('aria-disabled', busy);
@@ -1539,16 +1774,14 @@ function render(rec) {
   }
   renderSteps(rec);
 
-  // the lip-synced video replaces the original once it is done
-  const src = rec.lipsync_video_url
-    ? `${rec.lipsync_video_url}?v=${encodeURIComponent(rec.timings && rec.timings.lipsync)}`
-    : localVideo && localVideo.runId === rec.run_id ? localVideo.url : rec.input_url;
-  if (src && runVideo.dataset.src !== src) {
-    runVideo.src = src;
-    runVideo.dataset.src = src;
-  }
-  runVideo.hidden = !src;
-  $('videoPlaceholder').hidden = !!src;
+  // the lip-synced video plays in Dubbed mode once it is done (see showVideo)
+  originalSrc = localVideo && localVideo.runId === rec.run_id ? localVideo.url : rec.input_url;
+  lipsyncSrc = rec.lipsync_video_url && rec.dubbed_audio_url
+    ? `${rec.lipsync_video_url}?v=${fileVersion(rec, 'lipsync')}`
+    : null;
+  showVideo(!!prev && prev.run_id === rec.run_id);
+  runVideo.hidden = !originalSrc;
+  $('videoPlaceholder').hidden = !!originalSrc;
   useDub(rec);
 
   const diarized = !!rec.stage;
@@ -1631,14 +1864,30 @@ function renderAction(rec) {
     box.innerHTML = asrDoneRow(rec, n) + translatedRow(rec) + dubbedRow(rec) + lipsyncProgress(rec);
     return;
   }
+  if (rec.status === 'refreshing') {
+    const r = rec.refresh || {};
+    const seg = rec.segments.find(s => s.id === r.segment);
+    const what = seg ? ` (${fmt(seg.start)}, speaker ${seg.speaker})` : '';
+    const label = { translating: 'Translating', synthesizing: 'Generating speech', dubbing: 'Fitting and mixing the dub' }[r.step] || 'Starting';
+    box.innerHTML = asrDoneRow(rec, n) +
+      (rec.stage === 'translated' || rec.stage === 'dubbed' ? translatedRow(rec) : '') +
+      (rec.stage === 'dubbed' ? dubbedRow(rec) : '') +
+      `<div class="row"><strong>Updating the edited segment${what}</strong></div>` +
+      ((r.step || '').startsWith('lipsync')
+        ? lipsyncProgress({ ...rec, status: r.step })
+        : `<div class="row"><strong><span class="spin"></span> ${label}</strong></div>`) +
+      '<p class="hint">Only this segment is redone, fitted on its own; the rest of the run stays as it is.</p>';
+    return;
+  }
   if (rec.stage === 'translated' || rec.stage === 'dubbed') {
     // a failed lip-sync leaves the dub as it was: its error goes with the lip-sync row, not the dub button
     const lipFailed = rec.status === 'error' && (rec.failed_at || '').startsWith('lipsync');
+    const segFailed = rec.status === 'error' && rec.failed_at === 'refreshing';  // shown by itself, below
     box.innerHTML = asrDoneRow(rec, n) + translatedRow(rec);
     if (rec.stage === 'dubbed') box.insertAdjacentHTML('beforeend', dubbedRow(rec) + lipsyncRow(rec));
     if (rec.legacy) return;  // earlier jobs are read-only here
     const checkFailed = rec.segments.filter(s => s.review_error).length;
-    const unchecked = rec.segments.filter(s => s.translation && !s.review && !s.review_error).length;
+    const unchecked = rec.segments.filter(s => s.translation && !s.review && !s.review_error && !userEdited(s)).length;
     if (rec.target_language !== rec.language) addCheck(box, rec, checkFailed, unchecked);
     const dubbed = rec.stage === 'dubbed';
     if (dubbed) {
@@ -1676,7 +1925,7 @@ function renderAction(rec) {
     strat.addEventListener('change', hint);
     if (dubbed) $('refitBtn').addEventListener('click', () => startRefit($('refitBtn'), strat.value));
     const btn = $('dubBtn');
-    btn.textContent = rec.status === 'error' && !lipFailed ? 'Retry dub' : rec.stage === 'dubbed' ? 'Dub again' : `Dub · ${rec.target_language_name}`;
+    btn.textContent = rec.status === 'error' && !lipFailed && !segFailed ? 'Retry dub' : rec.stage === 'dubbed' ? 'Dub again' : `Dub · ${rec.target_language_name}`;
     btn.addEventListener('click', () => startDub(btn));
     const picks = [...document.querySelectorAll('#voicePicker select')];
     const needPick = () => {  // every speaker needs a voice before dubbing
@@ -1686,13 +1935,15 @@ function renderAction(rec) {
     needPick();
     for (const sel of picks) sel.addEventListener('change', needPick);
     addRedo(box, rec);
-    if (rec.status === 'error' && !lipFailed) addError(box, rec.error);
+    if (segFailed) addError(box, 'Updating the edited segment failed: ' + rec.error);
+    else if (rec.status === 'error' && !lipFailed) addError(box, rec.error);
     return;
   }
   if (rec.stage === 'transcribed') {
     box.innerHTML = asrDoneRow(rec, n);
     if (rec.legacy) return;  // earlier jobs are read-only here
-    const retry = rec.status === 'error';
+    const segFailed = rec.status === 'error' && rec.failed_at === 'refreshing';
+    const retry = rec.status === 'error' && !segFailed;
     box.insertAdjacentHTML('beforeend', `
       <div class="row">
         <label class="pick">Translate to <select id="targetSelect"></select></label>
@@ -1702,6 +1953,7 @@ function renderAction(rec) {
     $('translateBtn').addEventListener('click', () => startStep($('translateBtn'), 'translate', $('targetSelect').value));
     addRedo(box, rec);
     if (retry) addError(box, rec.error);
+    if (segFailed) addError(box, 'Updating the edited segment failed: ' + rec.error);
     return;
   }
   // diarized, waiting for the user (or a failed transcription to retry)
@@ -1738,8 +1990,8 @@ function translatedRow(rec) {
     const model = (rec.review.model || '').split('/').pop();
     check = rec.review.error && !segs.some(s => s.review)
       ? ' · <span style="color:var(--danger)">check failed</span>'
-      : ` · checked by ${esc(model)}: ${edited} edited, ${flagged} flagged` +
-        (bad ? `, <span style="color:var(--danger)">${bad} failed</span>` : '');
+      : `<span class="dbg"> · checked by ${esc(model)}: ${edited} edited, ${flagged} flagged` +
+        (bad ? `, <span style="color:var(--danger)">${bad} failed</span>` : '') + '</span>';
   }
   return `<div class="row"><span class="pill ok">✓ Translated → ${rec.target_language_name}</span>${stalePill(rec, 'translation')}<span class="count">${rec.translate_total || 0} segments${secs}${failed}${check}</span></div>`;
 }
@@ -1755,7 +2007,7 @@ function dubbedRow(rec) {
   const failed = fails ? ` · <span style="color:var(--danger)">${fails} failed</span>` : '';
   return `
     <div class="row"><span class="pill ok">✓ Dubbed · ${d.strategy || 'vanilla'}${rec.tts_style ? ` · ${rec.tts_style}` : ''}</span>${stalePill(rec, 'dub')}
-      <span class="count">${d.sped_up ?? 0} of ${d.fitted ?? 0} sped up · ${x(d.min_speed)}–${x(d.max_speed)}, median ${x(d.median_speed)}${d.merged ? ` · ${d.merged} merged block(s)` : ''}${d.speed_floor != null ? ` · floor ${x(d.speed_floor)}` : ''}${failed}</span></div>
+      <span class="count"><span class="dbg">${d.sped_up ?? 0} of ${d.fitted ?? 0} sped up · ${x(d.min_speed)}–${x(d.max_speed)}, median ${x(d.median_speed)}${d.merged ? ` · ${d.merged} merged block(s)` : ''}${d.speed_floor != null ? ` · floor ${x(d.speed_floor)}` : ''}${d.refit_vanilla ? ` · ${d.refit_vanilla} fitted alone after edits` : ''}</span>${failed}</span></div>
     <div class="links">
       <a href="${rec.dubbed_video_url}" download>dubbed.mp4 (dub + original track)</a>
       <a href="${rec.dubbed_audio_url}" download>dubbed_audio.wav</a>
@@ -1768,7 +2020,7 @@ function lipsyncRow(rec) {
   if (!l) return '';
   const left = (l.rejected || []).length + (l.skipped || []).length;
   const secs = rec.timings && rec.timings.lipsync != null ? ` in ${Math.round(rec.timings.lipsync)}s` : '';
-  const v = encodeURIComponent(rec.timings && rec.timings.lipsync);
+  const v = fileVersion(rec, 'lipsync');
   return `
     <div class="row"><span class="pill ok">✓ Lip-synced</span>${stalePill(rec, 'lipsync')}
       <span class="count">${(l.kept || []).length} of ${l.ranges} part(s) · ${l.kept_seconds}s of ${l.range_seconds}s synced${left ? ` · ${left} left as the original (failed the sync check)` : ''}${secs}</span></div>
@@ -1956,7 +2208,7 @@ function addRedo(box, rec) {
 
 // The translation check is a stage of its own: its button, and the editor for the system prompt it sends
 function addCheck(box, rec, failed, unchecked) {
-  const total = rec.segments.filter(s => s.translation).length;
+  const total = rec.segments.filter(s => s.translation && !userEdited(s)).length;
   const checked = rec.segments.filter(s => s.review).length;
   const pending = failed + unchecked;
   const redo = total > 0 && !pending;
@@ -2079,12 +2331,14 @@ function fillText(row, s, state) {
   if (state === 'done') {
     el.textContent = s.text || '(no speech recognised)';
     if (!s.text) el.classList.add('muted');
+    if (current && current.stage !== 'diarized') el.appendChild(editButton(row, s, 'text'));
   } else if (state === 'pending') {
     el.innerHTML = '<div class="skel"><span></span><span></span></div>';
   } else if (state === 'failed') {
     el.textContent = 'Transcription failed';
     el.classList.add('bad');
     el.title = s.error;
+    if (current && current.stage !== 'diarized') el.appendChild(editButton(row, s, 'text'));
   } else {
     el.textContent = 'Not transcribed yet';
     el.classList.add('muted');
@@ -2107,18 +2361,152 @@ function fillTranslation(row, s, state) {
   if (state === 'done') {
     el.textContent = s.translation || '(empty translation)';
     if (!s.translation) el.classList.add('muted');
+    el.appendChild(editButton(row, s, 'translation'));
   } else if (state === 'pending') {
     el.innerHTML = '<div class="skel"><span></span><span></span></div>';
   } else if (state === 'failed') {
     el.textContent = 'Translation failed';
     el.classList.add('bad');
     el.title = s.translation_error;
+    if (current && (current.stage === 'translated' || current.stage === 'dubbed')) el.appendChild(editButton(row, s, 'translation'));
+  }
+}
+
+// --- editing a segment's transcript or translation, and redoing just that segment ---
+
+const userEdited = s => s.text_edited || s.translation_edited;
+
+function editButton(row, s, field) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'edit-btn';
+  b.title = field === 'text' ? 'Edit the transcript' : 'Edit the translation';
+  b.innerHTML = '<span class="msi">edit</span>';
+  b.addEventListener('click', e => {
+    e.stopPropagation();
+    startEdit(row, field);
+  });
+  return b;
+}
+
+// Swaps the text for a textarea; renderSegments leaves the field alone while row.dataset.editing is set
+function startEdit(row, field) {
+  if (!current || current.legacy || RUNNING.includes(current.status)) return;
+  const s = current.segments.find(x => x.id === Number(row.dataset.id));
+  if (!s) return;
+  const el = row.querySelector(field === 'text' ? '.seg-text' : '.seg-tr');
+  row.dataset.editing = field;
+  el.className = field === 'text' ? 'seg-text' : 'seg-tr';
+  el.title = '';
+  el.hidden = false;
+  el.innerHTML = '';
+  const box = document.createElement('div');
+  box.className = 'seg-editor';
+  box.addEventListener('click', e => e.stopPropagation());  // a click on a row seeks the video
+  const area = document.createElement('textarea');
+  area.value = (field === 'text' ? s.text : s.translation) || '';
+  area.rows = 3;
+  const actions = document.createElement('div');
+  actions.className = 'row';
+  actions.innerHTML = '<button type="button" class="btn small">Cancel</button><button type="button" class="btn small primary">Save</button>';
+  const [cancel, save] = actions.querySelectorAll('button');
+  box.append(area, actions);
+  el.appendChild(box);
+  area.focus();
+  const done = () => {  // the next render fills the field again
+    delete row.dataset.editing;
+    delete row.dataset.key;
+    delete row.dataset.trKey;
+  };
+  cancel.addEventListener('click', () => {
+    done();
+    renderSegments(current);
+  });
+  area.addEventListener('keydown', e => {
+    if (e.key === 'Escape') cancel.click();
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) save.click();
+  });
+  save.addEventListener('click', async () => {
+    const text = area.value.trim();
+    if (!text) {
+      toast("The text can't be empty");
+      return;
+    }
+    save.disabled = cancel.disabled = true;
+    try {
+      const res = await fetch(`/v2/runs/${current.run_id}/segments/${s.id}/${field}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }),
+      });
+      const rec = await readJson(res);
+      if (!res.ok) throw new Error(rec.detail || res.statusText);
+      done();
+      showRecord(rec);
+    } catch (err) {
+      toast('Could not save the edit: ' + err.message);
+      save.disabled = cancel.disabled = false;
+    }
+  });
+}
+
+// Under an edited segment: what was edited and, while its translation / dub / lip-sync are behind, the button
+// that redoes them for this segment alone
+function fillEdit(row, s, rec) {
+  const el = row.querySelector('.seg-edit');
+  el.innerHTML = '';
+  el.hidden = !(userEdited(s) || s.refresh);
+  if (el.hidden) return;
+  const tag = (text, cls) => {
+    const t = document.createElement('span');
+    t.className = `tag ${cls || ''}`;
+    t.textContent = text;
+    el.appendChild(t);
+  };
+  if (s.text_edited) tag('Transcript edited');
+  if (s.translation_edited) tag('Translation edited');
+  if (!s.refresh) return;
+  const dubbed = rec.stage === 'dubbed';
+  tag(s.retranslate ? 'Not translated again yet' : 'Dub is out of date', 'warn');
+  const running = rec.status === 'refreshing' && rec.refresh && rec.refresh.segment === s.id;
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'btn small';
+  const label = !dubbed ? 'Translate again' : s.retranslate ? 'Translate & dub again' : 'Dub again';
+  btn.innerHTML = running ? '<span class="spin"></span> Updating…' : `<span class="msi">refresh</span>${label}`;
+  btn.disabled = rec.legacy || RUNNING.includes(rec.status);
+  btn.title = btn.disabled && !running
+    ? 'Wait for the current step to finish'
+    : [s.retranslate && 'translation', dubbed && 'speech', dubbed && 'dub (fitted on its own)', dubbed && rec.lipsync && 'lip-sync']
+      .filter(Boolean).join(', ').replace(/^./, c => c.toUpperCase()) + ' of this segment only';
+  btn.addEventListener('click', e => {
+    e.stopPropagation();
+    refreshSegment(btn, s.id);
+  });
+  el.appendChild(btn);
+}
+
+async function refreshSegment(btn, segId) {
+  if (!current) return;
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spin"></span> Starting…';
+  try {
+    const res = await fetch(`/v2/runs/${current.run_id}/segments/${segId}/refresh`, { method: 'POST' });
+    const rec = await readJson(res);
+    if (!res.ok) throw new Error(rec.detail || res.statusText);
+    showRecord(rec);
+  } catch (err) {
+    toast('Could not update the segment: ' + err.message);
+    const row = btn.closest('.seg');
+    if (row) delete row.dataset.editKey;
+    renderSegments(current);
   }
 }
 
 const ISSUE_NAMES = {
   too_long: 'too long', punctuation: 'punctuation', broken_meaning: 'broken sentence',
   mistranslation: 'mistranslation', too_literal: 'too literal', untranslated: 'untranslated',
+  wrong_gender: 'wrong gender',
 };
 
 // The translation check's result: issues, why, and (for an edit) the other version and a switch to it
@@ -2208,6 +2596,17 @@ function segSpeed(s) {
 }
 
 const clipAudio = new Audio();
+let clipUrl = null;  // the segment clip loaded in clipAudio
+
+// Each clip button shows ⏸ while its own clip is playing, ▶ otherwise
+function paintClipButtons() {
+  for (const b of document.querySelectorAll('.play[data-clip]')) {
+    const on = b.dataset.clip === clipUrl && !clipAudio.paused;
+    b.textContent = on ? '⏸' : '▶';
+    b.title = on ? 'Pause' : 'Play this segment\'s speech (before speed-up)';
+  }
+}
+for (const ev of ['play', 'pause', 'ended']) clipAudio.addEventListener(ev, paintClipButtons);
 
 function fillDub(row, s, rec, state) {
   const el = row.querySelector('.seg-dub');
@@ -2225,40 +2624,50 @@ function fillDub(row, s, rec, state) {
     const play = document.createElement('button');
     play.type = 'button';
     play.className = 'play';
-    play.textContent = '▶';
-    play.title = 'Play this segment\'s speech (before speed-up)';
+    play.dataset.clip = `/download/${rec.run_id}/tts/${s.id}?v=${encodeURIComponent(`${s.tts_voice}-${s.tts_duration}`)}`;
     play.addEventListener('click', e => {
       e.stopPropagation();
+      if (clipUrl === play.dataset.clip && !clipAudio.paused) { clipAudio.pause(); return; }
       runVideo.pause();
-      clipAudio.src = `/download/${rec.run_id}/tts/${s.id}?v=${encodeURIComponent(`${s.tts_voice}-${s.tts_duration}`)}`;
+      if (clipUrl !== play.dataset.clip) { clipUrl = play.dataset.clip; clipAudio.src = clipUrl; }
       clipAudio.play().catch(() => {});
     });
+    const on = clipUrl === play.dataset.clip && !clipAudio.paused;  // a re-render keeps a playing clip's ⏸
+    play.textContent = on ? '⏸' : '▶';
+    play.title = on ? 'Pause' : 'Play this segment\'s speech (before speed-up)';
     el.appendChild(play);
   }
   if (s.tts_voice) el.append(s.tts_voice);
   const speed = segSpeed(s);
+  const dbg = t => {  // a fitting detail, shown only in debug mode
+    const d = document.createElement('span');
+    d.className = 'dbg';
+    d.textContent = t;
+    el.appendChild(d);
+  };
   if (speed != null && state === 'done') {
     const badge = document.createElement('span');
     badge.className = 'speed ' + (speed <= 1.0001 ? 's1' : speed <= 1.3 ? 's2' : 's3');
     badge.textContent = `${speed.toFixed(2)}×`;
     el.appendChild(badge);
     if (s.dub && s.dub.unit_size > 1) {
-      el.append(`block of ${s.dub.unit_size}`);
+      dbg(`block of ${s.dub.unit_size}`);
       badge.title = `Fitted as one block with its neighbours; on its own it would need ${s.dub.vanilla_speed.toFixed(2)}×`;
-      if (Math.abs(s.dub.vanilla_speed - speed) > 0.005) el.append(`(alone ${s.dub.vanilla_speed.toFixed(2)}×)`);
+      if (Math.abs(s.dub.vanilla_speed - speed) > 0.005) dbg(`(alone ${s.dub.vanilla_speed.toFixed(2)}×)`);
     }
+    if (s.dub && s.dub.refit) dbg('fitted alone after an edit');
     if (s.dub && s.dub.needed_speed != null) {  // banded: raised to the floor, pauses stretched to fill the slot
-      if (speed - s.dub.needed_speed > 0.005) el.append(`(needs ${s.dub.needed_speed.toFixed(2)}×)`);
-      if (s.dub.stretched > 0) el.append(`pauses +${s.dub.stretched.toFixed(2)} s`);
-      if (s.dub.end_gap > 0.05) el.append(`ends ${s.dub.end_gap.toFixed(2)} s early`);
+      if (speed - s.dub.needed_speed > 0.005) dbg(`(needs ${s.dub.needed_speed.toFixed(2)}×)`);
+      if (s.dub.stretched > 0) dbg(`pauses +${s.dub.stretched.toFixed(2)} s`);
+      if (s.dub.end_gap > 0.05) dbg(`ends ${s.dub.end_gap.toFixed(2)} s early`);
     }
     if (s.dub && s.dub.matched_pauses != null) {  // cadence: pauses aligned to the speaker's, TTS edges trimmed
-      if (s.dub.matched_pauses > 0) el.append(`${s.dub.matched_pauses} pause(s) aligned`);
-      if (s.dub.compressed > 0.05) el.append(`pauses −${s.dub.compressed.toFixed(2)} s`);
-      if (s.dub.trimmed > 0.05) el.append(`trimmed ${s.dub.trimmed.toFixed(2)} s`);
+      if (s.dub.matched_pauses > 0) dbg(`${s.dub.matched_pauses} pause(s) aligned`);
+      if (s.dub.compressed > 0.05) dbg(`pauses −${s.dub.compressed.toFixed(2)} s`);
+      if (s.dub.trimmed > 0.05) dbg(`trimmed ${s.dub.trimmed.toFixed(2)} s`);
     }
     const tts = (s.dub && s.dub.tts_duration) ?? s.tts_duration;  // earlier jobs' dubs have another format
-    if (tts != null) el.append(`TTS ${tts.toFixed(1)} s → slot ${(s.end - s.start).toFixed(1)} s`);
+    if (tts != null) dbg(`TTS ${tts.toFixed(1)} s → slot ${(s.end - s.start).toFixed(1)} s`);
   }
 }
 
@@ -2266,6 +2675,7 @@ function renderSegments(rec) {
   const list = $('segList');
   const segs = rec.segments;
   $('segCount').textContent = `${segs.length} segments`;
+  list.classList.toggle('busy', !!rec.legacy || RUNNING.includes(rec.status));  // no editing meanwhile
   const rows = list.children;
   const same = rows.length === segs.length && segs.every((s, i) => Number(rows[i].dataset.id) === s.id);
   if (!same) {
@@ -2277,7 +2687,8 @@ function renderSegments(rec) {
       li.dataset.id = s.id;
       li.style.setProperty('--c', color(s.speaker));
       li.innerHTML = '<div class="seg-top"><span class="spk"></span><span class="time"></span><span class="dur"></span></div>' +
-        '<div class="seg-text"></div><div class="seg-tr" hidden></div><div class="seg-review" hidden></div><div class="seg-dub" hidden></div>';
+        '<div class="seg-text"></div><div class="seg-tr" hidden></div><div class="seg-review" hidden></div><div class="seg-dub" hidden></div>' +
+        '<div class="seg-edit" hidden></div>';
       li.querySelector('.spk').textContent = `Speaker ${s.speaker}`;
       li.querySelector('.time').textContent = `${fmt(s.start)} – ${fmt(s.end)}`;
       li.querySelector('.dur').textContent = `${(s.end - s.start).toFixed(1)} s`;
@@ -2292,7 +2703,7 @@ function renderSegments(rec) {
     const row = rows[i];
     const tr = trState(s, rec);
     const trKey = `${tr}|${s.translation}|${s.translation_error}`;
-    if (row.dataset.trKey !== trKey) {
+    if (row.dataset.trKey !== trKey && row.dataset.editing !== 'translation') {
       const wasWaiting = row.dataset.tr === 'pending';
       row.dataset.trKey = trKey;
       row.dataset.tr = tr;
@@ -2321,9 +2732,14 @@ function renderSegments(rec) {
         row.classList.add('fresh-dub');
       }
     }
+    const editKey = `${s.text_edited}|${s.translation_edited}|${s.retranslate}|${s.refresh}|${rec.stage}|${rec.status}|${JSON.stringify(rec.refresh)}|${!!rec.lipsync}`;
+    if (row.dataset.editKey !== editKey) {
+      row.dataset.editKey = editKey;
+      fillEdit(row, s, rec);
+    }
     const state = segState(s, rec);
     const key = `${state}|${s.text}|${s.error}`;
-    if (row.dataset.key === key) return;
+    if (row.dataset.key === key || row.dataset.editing === 'text') return;
     const wasPending = row.dataset.state === 'pending';
     row.dataset.key = key;
     row.dataset.state = state;

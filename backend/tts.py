@@ -130,12 +130,14 @@ def synthesize_chunks(
     progress=None,
     style: str | None = None,
     reuse: bool = False,
+    only: set[int] | None = None,
 ) -> dict:
     """Read each chunk's translation aloud into tts/<id>.wav. `voices` maps speaker -> voice (speakers left
     out are assigned automatically); `style` is one of STYLES, or None for the neutral reading. With `reuse`,
     clips already made from the same text with the same voice and style are kept (a clip from before tts_text
     was stored counts as made from the current text), so a retry only requests the failed or missing
-    ones. `progress()` is called once after the reset and then after each chunk with a translation. chunks.json
+    ones. `only`: chunk ids, to read just those (an edited segment); the others are left as they are.
+    `progress()` is called once after the reset and then after each chunk with a translation. chunks.json
     is written even when a fatal error stops the run. Returns stats."""
     key = api_key("tts")
     out_dir = jdir / "tts"
@@ -145,6 +147,8 @@ def synthesize_chunks(
     instructions = json.dumps({"lang": lang, **({"style": style} if style else {})})
 
     for c in chunks:
+        if only is not None and c["id"] not in only:
+            continue
         # a job can be re-voiced; drop the previous synthesis results first, unless reusable
         if (
             reuse
@@ -165,7 +169,7 @@ def synthesize_chunks(
     try:
         for c in chunks:
             text = c.get("translation")
-            if not text or c["tts_file"]:
+            if not text or c.get("tts_file") or (only is not None and c["id"] not in only):
                 continue
             voice = voices[c["speaker"]]
             try:

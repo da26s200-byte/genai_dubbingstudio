@@ -23,6 +23,8 @@ MIN_VOICED = 0.2  # a turn with fewer of its frames above the silence threshold 
 SILENCE_DB = -30.0  # frames this far below the file's 95th-percentile level are silence
 SUSTAIN = 0.2  # window for the lowest-sustained-energy fallback
 FALLBACK_WINDOW = 6.0  # no usable pause: cut at the quietest point in the last this-many seconds
+# Face-based fixes (lipsync/faces.py): False = dry run, they are only recorded in diarization.json
+ASD_APPLY = True
 
 _model = None
 
@@ -86,6 +88,39 @@ def diarize_vocals(jdir: Path, vocals_path: Path, ffmpeg_bin: str):
         payload["genders"] = {}
         payload["gender_error"] = str(exc)
     (jdir / "diarization.json").write_text(json.dumps(payload, indent=2))
+    return turns
+
+
+def apply_faces(jdir: Path, turns, error: str | None = None):
+    """Record the face-based fixes of faces.json (lipsync/faces.py) in diarization.json and, if ASD_APPLY,
+    use them: the turns become faces.json's, the audio-only ones are kept as `turns_raw`, genders are redone.
+    `error`: the faces step failed, so the audio-only turns stay. Returns [(speaker, start, end)]."""
+    path = jdir / "diarization.json"
+    payload = json.loads(path.read_text())
+    faces = None if error else json.loads((jdir / "faces.json").read_text())
+    payload["asd"] = {
+        "applied": bool(faces and ASD_APPLY and faces["fixes"]),
+        "error": error,
+        "fixes": faces["fixes"] if faces else [],
+        "speaker_map": faces["speaker_map"] if faces else None,
+    }
+    if payload["asd"]["applied"]:
+        payload["turns_raw"] = payload["turns"]
+        payload["turns"] = faces["turns"]
+        turns = [(t["speaker"], t["start"], t["end"]) for t in faces["turns"]]
+        payload["num_speakers"] = len({t[0] for t in turns})
+        try:
+            from . import gender
+        except ImportError:
+            import gender
+        if "gender_error" not in payload:
+            try:
+                data, sr = _read_wav(jdir / "vocals_16k.wav")
+                payload["genders"] = {str(s): g for s, g in gender.classify_speakers(data, sr, turns).items()}
+            except Exception as exc:
+                payload["genders"] = {}
+                payload["gender_error"] = str(exc)
+    path.write_text(json.dumps(payload, indent=2))
     return turns
 
 

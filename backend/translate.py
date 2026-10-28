@@ -70,12 +70,18 @@ class BatchError(RuntimeError):
     """The batch failed in a way a smaller batch may fix (too large, truncated, markers lost)."""
 
 
-def translate_chunks(jdir: Path, chunks: list[dict], source: str, target: str, progress=None) -> dict:
+def translate_chunks(
+    jdir: Path, chunks: list[dict], source: str, target: str, progress=None, only: set[int] | None = None
+) -> dict:
     """Fill chunk["translation"] for every chunk with text and no translation yet (or a failed one); chunks
     already translated are kept, so a retry only sends the rest. The caller clears translations made for
     another target. Returns request stats. `progress()` is called after each batch, so the caller can
-    publish translations as they arrive. chunks.json is written even when a fatal error stops the run."""
-    todo = [c for c in chunks if c.get("text") and c.get("translation") is None]
+    publish translations as they arrive. `only`: chunk ids, to translate just those (an edited segment).
+    chunks.json is written even when a fatal error stops the run."""
+    todo = [
+        c for c in chunks
+        if c.get("text") and c.get("translation") is None and (only is None or c["id"] in only)
+    ]
     for c in todo:
         c.pop("translation_error", None)
     stats = {"requests": 0, "rate_limits": {}, "attempts": 0, "raw_dir": jdir / "translation_raw"}

@@ -372,6 +372,9 @@
     main { padding: 16px; }
     .topbar { padding: 0 16px; gap: 10px; }
   }
+  /* Debug off (the default): no explainer hints, check reasons or fitting details */
+  :root:not([data-debug="on"]) :is(.hint:not(#prepHint):not(#promptMsg), .dbg, .seg-review .reason) { display: none !important; }
+  #debugBtn[aria-pressed="false"] { opacity: 0.55; }
 </style>
 </head>
 <body>
@@ -379,6 +382,7 @@
     <button id="menuBtn" class="icon-btn" type="button" aria-label="Past runs">☰</button>
     <div class="brand"><span class="logo">◐</span>Dubbing Studio</div>
     <nav class="steps" id="steps" aria-label="Progress"></nav>
+    <button id="debugBtn" class="theme-btn" type="button" aria-label="Toggle debug details" title="Debug details">Debug</button>
     <button id="themeBtn" class="theme-btn" type="button" aria-label="Toggle light/dark mode">☀</button>
     <button id="newBtn" class="btn primary" type="button">+ New video</button>
   </header>
@@ -531,6 +535,21 @@ const $ = id => document.getElementById(id);
   $('themeBtn').onclick = () => {
     root.dataset.theme = isDark() ? 'light' : 'dark';
     try { localStorage.setItem('theme', root.dataset.theme); } catch (e) {}
+    paint();
+  };
+  paint();
+})();
+
+// Debug details: hidden unless switched on with the top-bar button
+(() => {
+  const root = document.documentElement;
+  let saved = null;
+  try { saved = localStorage.getItem('debug'); } catch (e) {}
+  root.dataset.debug = saved === 'on' ? 'on' : 'off';
+  const paint = () => { $('debugBtn').setAttribute('aria-pressed', root.dataset.debug === 'on'); };
+  $('debugBtn').onclick = () => {
+    root.dataset.debug = root.dataset.debug === 'on' ? 'off' : 'on';
+    try { localStorage.setItem('debug', root.dataset.debug); } catch (e) {}
     paint();
   };
   paint();
@@ -1392,7 +1411,7 @@ function dubbedRow(rec) {
   const failed = fails ? ` · <span style="color:var(--danger)">${fails} failed</span>` : '';
   return `
     <div class="row"><span class="pill ok">✓ Dubbed · ${d.strategy || 'vanilla'}${rec.tts_style ? ` · ${rec.tts_style}` : ''}</span>${stalePill(rec, 'dub')}
-      <span class="count">${d.sped_up ?? 0} of ${d.fitted ?? 0} sped up · ${x(d.min_speed)}–${x(d.max_speed)}, median ${x(d.median_speed)}${d.merged ? ` · ${d.merged} merged block(s)` : ''}${d.speed_floor != null ? ` · floor ${x(d.speed_floor)}` : ''}${failed}</span></div>
+      <span class="count"><span class="dbg">${d.sped_up ?? 0} of ${d.fitted ?? 0} sped up · ${x(d.min_speed)}–${x(d.max_speed)}, median ${x(d.median_speed)}${d.merged ? ` · ${d.merged} merged block(s)` : ''}${d.speed_floor != null ? ` · floor ${x(d.speed_floor)}` : ''}</span>${failed}</span></div>
     <div class="links">
       <a href="${rec.dubbed_video_url}" download>dubbed.mp4 (dub + original track)</a>
       <a href="${rec.dubbed_audio_url}" download>dubbed_audio.wav</a>
@@ -1874,28 +1893,34 @@ function fillDub(row, s, rec, state) {
   }
   if (s.tts_voice) el.append(s.tts_voice);
   const speed = segSpeed(s);
+  const dbg = t => {  // a fitting detail, shown only in debug mode
+    const d = document.createElement('span');
+    d.className = 'dbg';
+    d.textContent = t;
+    el.appendChild(d);
+  };
   if (speed != null && state === 'done') {
     const badge = document.createElement('span');
     badge.className = 'speed ' + (speed <= 1.0001 ? 's1' : speed <= 1.3 ? 's2' : 's3');
     badge.textContent = `${speed.toFixed(2)}×`;
     el.appendChild(badge);
     if (s.dub && s.dub.unit_size > 1) {
-      el.append(`block of ${s.dub.unit_size}`);
+      dbg(`block of ${s.dub.unit_size}`);
       badge.title = `Fitted as one block with its neighbours; on its own it would need ${s.dub.vanilla_speed.toFixed(2)}×`;
-      if (Math.abs(s.dub.vanilla_speed - speed) > 0.005) el.append(`(alone ${s.dub.vanilla_speed.toFixed(2)}×)`);
+      if (Math.abs(s.dub.vanilla_speed - speed) > 0.005) dbg(`(alone ${s.dub.vanilla_speed.toFixed(2)}×)`);
     }
     if (s.dub && s.dub.needed_speed != null) {  // banded: raised to the floor, pauses stretched to fill the slot
-      if (speed - s.dub.needed_speed > 0.005) el.append(`(needs ${s.dub.needed_speed.toFixed(2)}×)`);
-      if (s.dub.stretched > 0) el.append(`pauses +${s.dub.stretched.toFixed(2)} s`);
-      if (s.dub.end_gap > 0.05) el.append(`ends ${s.dub.end_gap.toFixed(2)} s early`);
+      if (speed - s.dub.needed_speed > 0.005) dbg(`(needs ${s.dub.needed_speed.toFixed(2)}×)`);
+      if (s.dub.stretched > 0) dbg(`pauses +${s.dub.stretched.toFixed(2)} s`);
+      if (s.dub.end_gap > 0.05) dbg(`ends ${s.dub.end_gap.toFixed(2)} s early`);
     }
     if (s.dub && s.dub.matched_pauses != null) {  // cadence: pauses aligned to the speaker's, TTS edges trimmed
-      if (s.dub.matched_pauses > 0) el.append(`${s.dub.matched_pauses} pause(s) aligned`);
-      if (s.dub.compressed > 0.05) el.append(`pauses −${s.dub.compressed.toFixed(2)} s`);
-      if (s.dub.trimmed > 0.05) el.append(`trimmed ${s.dub.trimmed.toFixed(2)} s`);
+      if (s.dub.matched_pauses > 0) dbg(`${s.dub.matched_pauses} pause(s) aligned`);
+      if (s.dub.compressed > 0.05) dbg(`pauses −${s.dub.compressed.toFixed(2)} s`);
+      if (s.dub.trimmed > 0.05) dbg(`trimmed ${s.dub.trimmed.toFixed(2)} s`);
     }
     const tts = (s.dub && s.dub.tts_duration) ?? s.tts_duration;  // earlier jobs' dubs have another format
-    if (tts != null) el.append(`TTS ${tts.toFixed(1)} s → slot ${(s.end - s.start).toFixed(1)} s`);
+    if (tts != null) dbg(`TTS ${tts.toFixed(1)} s → slot ${(s.end - s.start).toFixed(1)} s`);
   }
 }
 
