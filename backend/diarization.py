@@ -14,15 +14,15 @@ FRAME_S = 0.02
 # Cleanup / chunking thresholds (seconds)
 MIN_SEG = 0.3  # drop diarization segments shorter than this
 INTERJECTION = 0.5  # shorter segment sandwiched by one other speaker counts as a pause
-LONG_PAUSE = 4.0  # same-speaker gap at least this long always ends a run (shorter gaps are billed as audio)
+LONG_PAUSE = 2.5  # same-speaker gap at least this long always ends a run (shorter gaps are billed as audio)
 PAD = 0.15  # padding added around each chunk for the ASR cut
-MAX_AUDIO = 20.0  # longest audio sent in one ASR request, padding included
+MAX_AUDIO = 15.0  # longest audio sent in one ASR request, padding included
 MAX_CHUNK = MAX_AUDIO - 2 * PAD  # runs longer than this are split; no chunk's speech span exceeds it
-MIN_PAUSE = 0.5  # silent stretches at least this long are recorded as pauses
+MIN_PAUSE = 0.27  # silent stretches at least this long are recorded as pauses, and are the cut options
 MIN_VOICED = 0.2  # a turn with fewer of its frames above the silence threshold is dropped (stem bleed)
 SILENCE_DB = -30.0  # frames this far below the file's 95th-percentile level are silence
 SUSTAIN = 0.2  # window for the lowest-sustained-energy fallback
-FALLBACK_WINDOW = 6.0  # no usable pause: cut at the quietest point in the last this-many seconds
+FALLBACK_WINDOW = 6.0  # a long piece is cut in its middle this-many seconds: at the longest pause, else the quietest point
 # Face-based fixes (lipsync/faces.py): False = dry run, they are only recorded in diarization.json
 ASD_APPLY = True
 
@@ -239,49 +239,20 @@ def _quiet_point(env, lo, hi):
     return min(max(t, lo), hi)
 
 
-def _cut_options(start, end, env, pauses):
-    """Where a run may be cut, as time-sorted (a, b, weight): a chunk ends at a, the next starts at b.
-    Every pause inside the run, weighted by its length, plus a quiet-point cut (weight 0) wherever
-    speech goes on for longer than MAX_CHUNK without one, so a split always exists."""
-    out = []
-    pos = start
-    for cut in [(s, e, e - s) for s, e in pauses if start < s and e < end] + [(end, end, None)]:
-        while cut[0] - pos > MAX_CHUNK:
-            t = _quiet_point(env, pos + MAX_CHUNK - FALLBACK_WINDOW, pos + MAX_CHUNK)
-            out.append((t, t, 0.0))
-            pos = t
-        if cut[2] is not None:
-            out.append(cut)
-        pos = cut[1]
-    return out
-
-
 def _split(start, end, env, pauses):
-    """Cut a run into the fewest chunks of at most MAX_CHUNK; among those, the split whose cuts have the
-    most pause time (so cuts land on the longest pauses). Shortest path over the cut options."""
+    """Cut a run into chunks of at most MAX_CHUNK, recursively: a piece that's too long is cut in its middle
+    FALLBACK_WINDOW, at the longest pause whose midpoint lies there (the pause belongs to neither half), else
+    at the quietest point there; each half is cut again while it's too long."""
     if end - start <= MAX_CHUNK:
         return [(start, end)]
-    # nodes[0] is the run start; a chunk starts at nodes[i][1] and may end at nodes[j][0] for a later j
-    nodes = [(start, start, 0.0)] + _cut_options(start, end, env, pauses) + [(end, end, 0.0)]
-    best = [None] * len(nodes)  # (chunks, -pause seconds, previous node)
-    best[0] = (0, 0.0, None)
-    for j in range(1, len(nodes)):
-        for i in range(j - 1, -1, -1):
-            if nodes[j][0] - nodes[i][1] > MAX_CHUNK:
-                break  # earlier nodes start even further back
-            if best[i] is None or nodes[j][0] <= nodes[i][1]:
-                continue
-            cand = (best[i][0] + 1, best[i][1] - nodes[j][2], i)
-            if best[j] is None or cand[:2] < best[j][:2]:
-                best[j] = cand
-
-    out = []
-    j = len(nodes) - 1
-    while j:
-        i = best[j][2]
-        out.append((nodes[i][1], nodes[j][0]))
-        j = i
-    return out[::-1]
+    mid = (start + end) / 2
+    lo, hi = mid - FALLBACK_WINDOW / 2, mid + FALLBACK_WINDOW / 2
+    inside = [(s, e) for s, e in pauses if start < s and e < end and lo <= (s + e) / 2 <= hi]
+    if inside:
+        a, b = max(inside, key=lambda p: (p[1] - p[0], -abs((p[0] + p[1]) / 2 - mid)))
+    else:
+        a = b = _quiet_point(env, lo, hi)
+    return _split(start, a, env, pauses) + _split(b, end, env, pauses)
 
 
 def build_chunks(turns, env, pauses, duration):

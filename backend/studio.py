@@ -148,20 +148,27 @@ def _read_info(jdir: Path) -> dict | None:
     return None
 
 
+MERGED_KEYS = {"id", "speaker", "start", "end", "cut_start", "cut_end", "text", "text_raw", "punctuated", "error", "sub_chunks"}
+
+
 def _segments(chunks: list[dict]) -> list[dict]:
-    """What the UI needs of each chunk. Builds new dicts, so it doubles as a snapshot."""
+    """What the UI shows: one row per short segment (the merged chunk's "sub_chunks"; a chunk that isn't merged is
+    its own segment). `parent_id` is the merged chunk the segment is translated, checked and dubbed with. Builds
+    new dicts, so it doubles as a snapshot."""
     return [
         {
-            "id": c["id"],
-            "speaker": c["speaker"],
-            "start": c["start"],
-            "end": c["end"],
-            "text": c.get("text"),
-            "error": c.get("error"),
-            "translation": c.get("translation"),
+            "id": s["id"],
+            "parent_id": c["id"],
+            "speaker": s["speaker"],
+            "start": s["start"],
+            "end": s["end"],
+            "text": s.get("text"),
+            "error": s.get("error") or c.get("error"),
+            "translation": s.get("translation"),
+            "translation_overflow": s.get("translation_overflow"),
             "translation_error": c.get("translation_error"),
-            "translation_original": c.get("translation_original"),
-            "review": c.get("review"),
+            "translation_original": s.get("translation_original"),
+            "review": _sub_review(c, s),
             "review_error": c.get("review_error"),
             "tts": bool(c.get("tts_file")),
             "tts_voice": c.get("tts_voice"),
@@ -169,13 +176,102 @@ def _segments(chunks: list[dict]) -> list[dict]:
             "tts_error": c.get("tts_error"),
             "dub": c.get("dub"),
             "dub_error": c.get("dub_error"),
-            "text_edited": bool(c.get("text_edited")),
-            "translation_edited": bool(c.get("translation_edited")),
-            "retranslate": bool(c.get("retranslate")),
-            "refresh": bool(c.get("refresh")),
+            "text_edited": bool(s.get("text_edited")),
+            "translation_edited": bool(s.get("translation_edited")),
+            "retranslate": bool(s.get("retranslate")),
+            "refresh": bool(s.get("refresh")),
         }
         for c in chunks
+        for s in c.get("sub_chunks") or [c]
     ]
+
+
+def _sub_review(c: dict, s: dict) -> dict | None:
+    """The check's result for the merged chunk `c`, as seen from its segment `s`: "reviewed" is the segment's
+    slice of the edit, and "using_edit" whether the chunk has the edit (rather than the translation before)."""
+    r = c.get("review")
+    if not r:
+        return r
+    using = bool(r.get("changed")) and c.get("translation") == r.get("reviewed")
+    if s is c:
+        return {**r, "using_edit": using}
+    return {**r, "reviewed": s.get("translation_reviewed"), "using_edit": using}
+
+
+def _find(chunks: list[dict], seg_id: int):
+    """The chunk holding the segment `seg_id` (a UI id), and the segment: the chunk itself when it isn't merged.
+    (None, None) if there is no such segment."""
+    for c in chunks:
+        if c.get("sub_chunks"):
+            for s in c["sub_chunks"]:
+                if s["id"] == seg_id:
+                    return c, s
+        elif c["id"] == seg_id:
+            return c, c
+    return None, None
+
+
+def _unmerge(chunks: list[dict]) -> list[dict]:
+    """The short segments of the merged chunks, with their texts, errors and edits, as before the merge."""
+    return [dict(s) for c in chunks for s in c.get("sub_chunks", [c])]
+
+
+def _merge_again(before: list[dict], shorts: list[dict]) -> list[dict]:
+    """merge_chunks, keeping what each merged chunk had in the earlier pass (translation, check, speech, dub). A
+    chunk whose text changed is marked for translating again."""
+    merged = asr.merge_chunks(shorts)
+    old = {c["id"]: c for c in before if c.get("sub_chunks")}
+    for c in merged:
+        prev = old.get(c["id"])
+        if prev is None:
+            continue
+        for k, v in prev.items():
+            if k not in MERGED_KEYS:
+                c.setdefault(k, v)
+        if prev.get("text") != c.get("text") and prev.get("translation") is not None:
+            for unit in [c, *c["sub_chunks"]]:
+                unit["retranslate"] = unit["refresh"] = True
+        if c.get("translation") is not None:
+            translate.map_sub_translations(c)
+    return merged
+
+
+def _upgrade(jdir: Path, chunks: list[dict]) -> list[dict]:
+    """Chunks saved before the short segments were shown: each segment gets the fields the merge now copies
+    (from chunks_asr_raw.json, else its chunk's), and its slice of the chunk's translation."""
+    if not any(s.get("speaker") is None for c in chunks for s in c.get("sub_chunks") or []):
+        return chunks
+    raw_path = jdir / "chunks_asr_raw.json"
+    raw = {r["id"]: r for r in json.loads(raw_path.read_text())} if raw_path.exists() else {}
+    for c in chunks:
+        for s in c.get("sub_chunks") or []:
+            r = raw.get(s["id"], {})
+            s.setdefault("speaker", r.get("speaker", c["speaker"]))
+            s.setdefault("cut_start", r.get("cut_start", s["start"]))
+            s.setdefault("cut_end", r.get("cut_end", s["end"]))
+        if c.get("translation") is not None:
+            translate.map_sub_translations(c)
+    (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
+    return chunks
+
+
+def _set_flag(c: dict, sub: dict, name: str, on: bool = True):
+    """Mark the segment `sub` of chunk `c` with `name`; the chunk carries the mark while any of its segments does.
+    Pass on=False to clear it."""
+    if on:
+        sub[name] = True
+        c[name] = True
+        return
+    sub.pop(name, None)
+    if not any(s.get(name) for s in c.get("sub_chunks") or []):
+        c.pop(name, None)
+
+
+def _clear_all(c: dict, *names: str):
+    """Clear the marks on the chunk and on each of its segments."""
+    for unit in [c, *(c.get("sub_chunks") or [])]:
+        for name in names:
+            unit.pop(name, None)
 
 
 def _reached(info: dict, stage: str) -> bool:
@@ -207,7 +303,7 @@ def _speakers(chunks: list[dict], genders: dict) -> list[dict]:
     """Per speaker: segment count, seconds of speech and the detected gender ("female", "male", "unknown";
     None for runs from before gender detection)."""
     out: dict[int, dict] = {}
-    for c in chunks:
+    for c in _segments(chunks):
         s = out.setdefault(c["speaker"], {"speaker": c["speaker"], "segments": 0, "seconds": 0.0})
         s["segments"] += 1
         s["seconds"] += c["end"] - c["start"]
@@ -224,37 +320,38 @@ def _speakers(chunks: list[dict], genders: dict) -> list[dict]:
 
 
 def _asr_done(chunks: list[dict]) -> int:
-    return sum(1 for c in chunks if c.get("text") is not None or c.get("error"))
+    return sum(1 for x in _segments(chunks) if x["text"] is not None or x["error"])
 
 
 def _translate_total(chunks: list[dict]) -> int:
     """Chunks translation works on: those with text (failed or empty transcripts are skipped)."""
-    return sum(1 for c in chunks if c.get("text"))
+    return sum(1 for x in _segments(chunks) if x["text"])
 
 
 def _translate_done(chunks: list[dict]) -> int:
-    return sum(1 for c in chunks if c.get("text") and (c.get("translation") is not None or c.get("translation_error")))
+    return sum(1 for x in _segments(chunks) if x["text"] and (x["translation"] is not None or x["translation_error"]))
 
 
 def _review_total(chunks: list[dict]) -> int:
-    """Chunks the translation check works on: those with a translation that the user didn't edit."""
-    return sum(1 for c in chunks if c.get("translation") and not review.edited(c))
+    """Segments the translation check works on: those of the chunks with a translation that the user didn't
+    edit (the check reads whole chunks)."""
+    return sum(len(c.get("sub_chunks") or [c]) for c in chunks if c.get("translation") and not review.edited(c))
 
 
 def _review_done(chunks: list[dict]) -> int:
     return sum(
-        1 for c in chunks
+        len(c.get("sub_chunks") or [c]) for c in chunks
         if c.get("translation") and not review.edited(c) and (c.get("review") or c.get("review_error"))
     )
 
 
 def _tts_total(chunks: list[dict]) -> int:
     """Chunks TTS works on: those with a translation."""
-    return sum(1 for c in chunks if c.get("translation"))
+    return sum(1 for x in _segments(chunks) if x["translation"])
 
 
 def _tts_done(chunks: list[dict]) -> int:
-    return sum(1 for c in chunks if c.get("translation") and (c.get("tts_file") or c.get("tts_error")))
+    return sum(1 for x in _segments(chunks) if x["translation"] and (x["tts"] or x["tts_error"]))
 
 
 def _voices(jdir: Path, info: dict, chunks: list[dict]) -> dict:
@@ -287,7 +384,7 @@ def _record(run_id: str, info: dict, chunks: list[dict]) -> dict:
         "speakers": _speakers(chunks, gender.load_details(_run_dir(run_id))),
         "segments": _segments(chunks),
         "asr_done": _asr_done(chunks),
-        "asr_total": len(chunks),
+        "asr_total": len(_segments(chunks)),
         "translate_done": _translate_done(chunks),
         "translate_total": _translate_total(chunks),
         "review": info.get("review"),
@@ -315,7 +412,7 @@ def _load(run_id: str):
     info = _read_info(jdir) if jdir.is_dir() else None
     if info is None:
         raise HTTPException(status_code=404, detail="no saved run with this id")
-    chunks = json.loads((jdir / "chunks.json").read_text())
+    chunks = _upgrade(jdir, json.loads((jdir / "chunks.json").read_text()))
     if run_id not in runs:
         _set(run_id, **_record(run_id, info, chunks), status=info["stage"])
     return jdir, info, chunks
@@ -354,7 +451,7 @@ def list_runs():
             continue
         info = _read_info(d)
         if info:
-            chunks = json.loads((d / "chunks.json").read_text())
+            chunks = _upgrade(d, json.loads((d / "chunks.json").read_text()))
             out[d.name] = _summary({**_record(d.name, info, chunks), "status": info["stage"]})
     for run_id, record in runs.items():  # not saved yet: still before diarization finished, or failed there
         if run_id not in out:
@@ -627,7 +724,7 @@ def choose_translation(run_id: str, seg_id: int, body: dict = Body(default={})):
         if runs.get(run_id, {}).get("status") in RUNNING:
             raise HTTPException(status_code=409, detail="a step is already running for this run")
         chunks = json.loads((jdir / "chunks.json").read_text())
-        c = next((c for c in chunks if c["id"] == seg_id), None)
+        c, _ = _find(chunks, seg_id)  # the check edits the whole merged chunk
         if c is None:
             raise HTTPException(status_code=404, detail="no segment with this id")
         r = c.get("review") or {}
@@ -649,7 +746,8 @@ def _edited_text(body: dict) -> str:
 
 
 def _edit_segment(run_id: str, seg_id: int, stage: str, edit):
-    """Load the run, check it's editable, apply `edit(info, chunk)` to the segment and save chunks.json."""
+    """Load the run, check it's editable, apply `edit(info, chunk, segment)` to the short segment `seg_id` and its
+    merged chunk, and save chunks.json."""
     jdir, info, _ = _load(run_id)
     if info.get("legacy"):
         raise HTTPException(status_code=403, detail="earlier jobs are read-only in the studio")
@@ -659,10 +757,10 @@ def _edit_segment(run_id: str, seg_id: int, stage: str, edit):
         if runs.get(run_id, {}).get("status") in RUNNING:
             raise HTTPException(status_code=409, detail="a step is already running for this run")
         chunks = json.loads((jdir / "chunks.json").read_text())
-        c = next((c for c in chunks if c["id"] == seg_id), None)
+        c, s = _find(chunks, seg_id)
         if c is None:
             raise HTTPException(status_code=404, detail="no segment with this id")
-        edit(info, c)
+        edit(info, c, s)
         (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
     _set(run_id, segments=_segments(chunks))
     return runs[run_id]
@@ -675,15 +773,20 @@ def edit_text(run_id: str, seg_id: int, body: dict = Body(default={})):
     Edited segments are never sent to the translation check."""
     text = _edited_text(body)
 
-    def edit(info, c):
-        if text == c.get("text"):
+    def edit(info, c, s):
+        if text == s.get("text"):
             return
-        c["text"] = text
-        c.pop("error", None)
-        c["text_edited"] = True
+        s["text"] = text
+        s.pop("error", None)
+        _set_flag(c, s, "text_edited")
+        if s is not c:  # the merged chunk is translated as one: its text is its segments'
+            c["text"] = " ".join(x["text"].strip() for x in c["sub_chunks"] if x.get("text") and x["text"].strip())
+            if not any(x.get("error") for x in c["sub_chunks"]):
+                c.pop("error", None)
         # once translated (or the run is), it needs its own translation; else the translation step does it
         if c.get("translation") is not None or _reached(info, "translated"):
-            c["retranslate"] = c["refresh"] = True
+            _set_flag(c, s, "retranslate")
+            _set_flag(c, s, "refresh")
 
     return _edit_segment(run_id, seg_id, "transcribed", edit)
 
@@ -695,17 +798,19 @@ def edit_translation(run_id: str, seg_id: int, body: dict = Body(default={})):
     speech, its fit and its lip-sync."""
     text = _edited_text(body)
 
-    def edit(info, c):
-        if text == c.get("translation") and not c.get("retranslate"):
+    def edit(info, c, s):
+        if text == s.get("translation") and not s.get("retranslate"):
             return
-        review.set_translation(c, text)
-        c["translation_edited"] = True
-        for k in ("translation_error", "review", "review_error", "translation_original", "retranslate"):
+        for k in ("translation_error", "review", "review_error", "translation_original"):
             c.pop(k, None)
-        if info["stage"] == "dubbed":
-            c["refresh"] = True
-        else:
-            c.pop("refresh", None)
+        _set_flag(c, s, "retranslate", on=False)
+        _set_flag(c, s, "translation_edited")
+        if s is c:
+            review.set_translation(c, text)
+        else:  # the merged chunk is spoken as one: its translation is its segments', joined
+            s["translation"] = text
+            review.set_translation(c, " ".join(x["translation"] for x in c["sub_chunks"] if x.get("translation")))
+        _set_flag(c, s, "refresh", on=info["stage"] == "dubbed")
 
     return _edit_segment(run_id, seg_id, "translated", edit)
 
@@ -719,7 +824,7 @@ def refresh_segment(run_id: str, seg_id: int):
     jdir, info, chunks = _load(run_id)
     if info.get("legacy"):
         raise HTTPException(status_code=403, detail="earlier jobs are read-only in the studio")
-    c = next((c for c in chunks if c["id"] == seg_id), None)
+    c, _ = _find(chunks, seg_id)  # the merged chunk is translated and dubbed as one, so it is refreshed whole
     if c is None:
         raise HTTPException(status_code=404, detail="no segment with this id")
     if not c.get("refresh"):
@@ -770,8 +875,8 @@ def set_speaker_gender(run_id: str, speaker: int, body: dict = Body(default={}))
 @router.post("/runs/{run_id}/dub")
 def dub_run(run_id: str, body: dict = Body(default={})):
     """TTS for every translated segment with the chosen voices, then the speed-up-only dub, in the background.
-    Body {"voices": {"<speaker>": voice}, "strategy": "vanilla" | "merged", "style": one of tts.STYLES or null};
-    speakers left out get a voice automatically, the strategy defaults to the run's last one (else vanilla),
+    Body {"voices": {"<speaker>": voice}, "strategy": one of dubbing.STRATEGIES, "style": one of tts.STYLES or null};
+    speakers left out get a voice automatically, the strategy defaults to the run's last one (else cadence-fine),
     and no style means the neutral reading. A dubbed run can be dubbed
     again (other voices): TTS is redone for segments whose voice or style changed, or that failed, then the
     dub is redone. POST /refit redoes only the fit."""
@@ -842,7 +947,7 @@ def lipsync_run(run_id: str):
 
 
 def _strategy(body: dict, info: dict) -> str:
-    strategy = body.get("strategy") or (info.get("dub") or {}).get("strategy") or "vanilla"
+    strategy = body.get("strategy") or (info.get("dub") or {}).get("strategy") or "cadence-fine"
     if strategy not in dubbing.STRATEGIES:
         raise HTTPException(status_code=400, detail=f"unknown fitting strategy: {strategy}")
     return strategy
@@ -922,12 +1027,19 @@ def _faces_step(run_id: str, jdir: Path, video_path: Path, turns):
 
 def _asr_step(run_id: str, jdir: Path, info: dict, target: str | None, redo: bool = False, language: str | None = None):
     chunks = json.loads((jdir / "chunks.json").read_text())
+    raw_path = jdir / "chunks_asr_raw.json"
+    # the merged chunks of an earlier pass, whose translation and dub the new merge keeps
+    before = chunks if any("sub_chunks" in c for c in chunks) else None
+    if redo and raw_path.exists():  # a full redo starts again from the original diarization cuts
+        chunks = json.loads(raw_path.read_text())
+    elif before is not None:  # ASR works on the short segments
+        chunks = _unmerge(chunks)
     if redo:  # every segment is sent again; what came after the transcript is kept, but outdated
         if language:
             info["language"] = language
         for c in chunks:
             c["text"] = None
-            for k in ("error", "text_edited", "retranslate", "refresh"):
+            for k in ("error", "text_raw", "punctuated", "text_edited", "retranslate", "refresh"):
                 c.pop(k, None)
         _mark_stale(info, chunks, "translation", "dub", "lipsync")
         _save_info(jdir, info)
@@ -943,6 +1055,18 @@ def _asr_step(run_id: str, jdir: Path, info: dict, target: str | None, redo: boo
 
     start = time.perf_counter()
     failed = asr.transcribe_chunks(jdir, chunks, info["language"], progress=report)
+
+    if before is None or redo:  # the transcripts as they came back, for a redo
+        raw_path.write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
+    try:  # the short segments, before the merge: each keeps its own punctuated text for the UI
+        asr.punctuate_chunks(jdir, chunks, info["language"], progress=report)
+    except Exception:  # no OpenRouter key or a failed request: the transcripts stay as they are
+        pass
+    # rejoin the mini-pause cuts: translation, the check and the dub work on the merged chunks
+    chunks = asr.merge_chunks(chunks) if before is None else _merge_again(before, chunks)
+    (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
+    report()
+    failed = sum(1 for c in chunks if c.get("error"))
 
     _advance(info, "transcribed")
     info["asr_failed"] = failed
@@ -967,8 +1091,7 @@ def _translate_step(run_id: str, jdir: Path, info: dict, chunks: list[dict], tar
             if c.get("tts_file"):  # see review.set_translation
                 c.setdefault("tts_text", c.get("translation"))
             c.pop("translation", None)
-            for k in ("review", "review_error", "translation_original", "translation_edited", "retranslate", "refresh"):
-                c.pop(k, None)
+            _clear_all(c, "review", "review_error", "translation_original", "translation_edited", "retranslate", "refresh")
         c.pop("translation_error", None)
     info["target_language"] = target
     _save_info(jdir, info)  # saved first, so translations kept on disk after a failure match the target
@@ -1049,7 +1172,7 @@ def _dub_step(run_id: str, jdir: Path, info: dict, chunks: list[dict], voices: d
     )
     for c in chunks:  # the whole dub is redone from speech that matches each segment's text
         if not c.get("retranslate"):
-            c.pop("refresh", None)
+            _clear_all(c, "refresh")
     info["voices"] = stats["voices"]
     info["tts_style"] = style
     info["tts_failed"] = stats["failed"]
@@ -1110,24 +1233,42 @@ def _lipsync_info(jdir: Path) -> dict:
 
 
 def _retranslate(jdir: Path, info: dict, chunks: list[dict], ids: set[int]) -> list[int]:
-    """Translate again the segments in `ids` (their transcript was edited). A segment whose request fails keeps
-    its old translation and its `retranslate` mark, with translation_error. Returns the ids that failed."""
+    """Translate again the merged chunks in `ids` (a transcript of theirs was edited). The segments whose
+    translation the user wrote, and whose transcript wasn't edited since, keep it in place of their slice of the
+    new translation. A chunk whose request fails keeps its old translation and its `retranslate` mark, with
+    translation_error. Returns the ids that failed."""
     todo = [c for c in chunks if c["id"] in ids]
-    old = {c["id"]: c.get("translation") for c in todo}
+    old = {c["id"]: (c.get("translation"), [s.get("translation") for s in c.get("sub_chunks") or []]) for c in todo}
     for c in todo:
         if c.get("tts_file"):  # see review.set_translation
             c.setdefault("tts_text", c.get("translation"))
         c["translation"] = None
-        for k in ("review", "review_error", "translation_original", "translation_edited"):
+        for k in ("review", "review_error", "translation_original"):
             c.pop(k, None)
     try:
         translate.translate_chunks(jdir, chunks, info["language"], info["target_language"], only=ids)
     finally:
         for c in todo:
-            if c.get("translation") is None:
-                c["translation"] = old[c["id"]]
-            else:
-                c.pop("retranslate", None)
+            subs = c.get("sub_chunks") or []
+            translation, slices = old[c["id"]]
+            if c.get("translation") is None:  # failed: the segments get their old slices back
+                for s, t in zip(subs, slices):
+                    s["translation"] = t
+                review.set_translation(c, translation)
+                continue
+            # segments with their own translation, whose transcript wasn't edited since, keep it
+            mine = {s["id"] for s, t in zip(subs, slices) if s.get("translation_edited") and not s.get("retranslate") and t}
+            if mine:
+                for s, t in zip(subs, slices):
+                    if s["id"] in mine:
+                        s["translation"] = t
+                review.set_translation(c, " ".join(s["translation"] for s in subs if s.get("translation")))
+            _clear_all(c, "retranslate")
+            for s in subs:
+                if s["id"] not in mine:
+                    s.pop("translation_edited", None)
+            if not mine:
+                c.pop("translation_edited", None)
         (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
     return [c["id"] for c in todo if c.get("retranslate")]
 
@@ -1137,8 +1278,10 @@ def _refresh_step(run_id: str, jdir: Path, info: dict, chunks: list[dict], seg_i
     dubbed run, its speech (the run's voices and style), a vanilla fit of it alone spliced into the dub
     (dubbing.refit_segments; a merged block it was part of is taken apart, each of its segments fitted alone);
     if the run was lip-synced, the pre-pass again (it reuses faces.json) and the worker on the ranges where
-    the dub changed (--update), keeping the other clips. A failure leaves the segment marked `refresh`."""
-    c = next(c for c in chunks if c["id"] == seg_id)
+    the dub changed (--update), keeping the other clips. A failure leaves the segment marked `refresh`. `seg_id`
+    is the short segment the user refreshed; its merged chunk is what is translated and dubbed again."""
+    c, _ = _find(chunks, seg_id)
+    cid = c["id"]
     start = time.perf_counter()
 
     def step(name):
@@ -1146,21 +1289,21 @@ def _refresh_step(run_id: str, jdir: Path, info: dict, chunks: list[dict], seg_i
 
     if c.get("retranslate"):
         step("translating")
-        if _retranslate(jdir, info, chunks, {seg_id}):
+        if _retranslate(jdir, info, chunks, {cid}):
             raise RuntimeError(f"translation failed: {c.get('translation_error')}")
 
     if info["stage"] == "dubbed":
         step("synthesizing")
         voices = {int(s): v for s, v in (info.get("voices") or {}).items()}
         stats = tts.synthesize_chunks(
-            jdir, chunks, info["target_language"], voices, style=info.get("tts_style"), reuse=True, only={seg_id}
+            jdir, chunks, info["target_language"], voices, style=info.get("tts_style"), reuse=True, only={cid}
         )
         info["tts_failed"] = stats["failed"]
         if not c.get("tts_file"):
             raise RuntimeError(f"speech failed: {c.get('tts_error')}")
 
         step("dubbing")
-        fit = dubbing.refit_segments(jdir, chunks, {seg_id}, jdir / info["video"], _cfg["ffmpeg_bin"])
+        fit = dubbing.refit_segments(jdir, chunks, {cid}, jdir / info["video"], _cfg["ffmpeg_bin"])
         info["dub"] = {**info["dub"], **fit["summary"]}
         info["refreshes"] = info.get("refreshes", 0) + 1  # the dub's files changed (the UI's cache key)
         _save_info(jdir, info)
@@ -1180,7 +1323,7 @@ def _refresh_step(run_id: str, jdir: Path, info: dict, chunks: list[dict], seg_i
             info["lipsync"] = _lipsync_info(jdir)
             info["refreshes"] += 1
 
-    c.pop("refresh", None)
+    _clear_all(c, "refresh")
     (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
     info["timings"] = {**info.get("timings", {}), "refresh": round(time.perf_counter() - start, 2)}
     _save_info(jdir, info)

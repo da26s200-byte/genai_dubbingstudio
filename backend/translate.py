@@ -1,5 +1,6 @@
 import json
 import re
+from bisect import bisect_right
 import threading
 import time
 from collections import deque
@@ -33,6 +34,11 @@ _sent_lock = threading.Lock()
 MAX_BATCH_CHARS = 700
 MAX_BATCH_CHUNKS = 30
 MARKER = re.compile(r"^\s*\[(\d+)\]\s*(.*)$")
+
+# A chunk longer than MAX_BATCH_CHARS (after the post-ASR merge) is cut at punctuation and its pieces translated apart
+SENTENCE_END = set("।॥.?!۔؟᱾᱿꯫…")
+CLAUSE = set(",;:،؛—–")
+CLOSERS = set("\"'”’)]")
 
 # Target languages accepted by the Bodhan translation API (bhb and bho are refused)
 LANGUAGES = {
@@ -98,30 +104,235 @@ def translate_chunks(
                 langs["target_script"] = TARGET_SCRIPT
             if source in LANGUAGES:  # bhb / bho can be transcribed but aren't translation codes
                 langs["source_language_code"] = source
-            for batch in _batches(todo):
+            pieces = {c["id"]: [{"chunk": c, "text": t} for t in _split_text(c["text"])] for c in todo}
+            for batch in _batches([p for ps in pieces.values() for p in ps]):
                 _translate_batch(batch, langs, key, stats)
+                _assemble(todo, pieces)
                 if progress:
                     progress()
     finally:
         for c in chunks:
             c.setdefault("translation", None)
+            map_sub_translations(c)
         (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
     stats["failed"] = sum(1 for c in chunks if c.get("translation_error"))
     return stats
 
 
-def _batches(chunks):
-    """Consecutive chunks packed up to MAX_BATCH_CHARS / MAX_BATCH_CHUNKS."""
+OVERFLOW_CHARS = 50  # the dimmed start of the next segment shown after a segment cut mid-sentence
+
+
+def map_sub_translations(chunk: dict):
+    """Give each short segment of a merged chunk its slice of the merged translation: "translation", and
+    "translation_original" (the translation before the check, when there is one) and "translation_reviewed" (the
+    check's edit, when there is one). A segment that ends
+    mid-sentence also gets "translation_overflow": the start of what follows it, up to the next punctuation
+    mark or OVERFLOW_CHARS. Call it whenever the chunk's translation changes."""
+    subs = chunk.get("sub_chunks")
+    if not subs:
+        return
+    tr = chunk.get("translation")
+    original = chunk.get("translation_original")
+    if tr is None:
+        pieces, cuts = [None] * len(subs), None
+    else:
+        pieces, cuts = _slices(subs, tr)
+    origs = _slices(subs, original)[0] if original is not None else [None] * len(subs)
+    reviewed = (chunk.get("review") or {}).get("reviewed")
+    edits = _slices(subs, reviewed)[0] if reviewed is not None else [None] * len(subs)
+    for k, s in enumerate(subs):
+        s["translation"] = pieces[k]
+        s["translation_original"] = origs[k]
+        s["translation_reviewed"] = edits[k]
+        s["translation_overflow"] = None
+        text = (s.get("text") or "").strip()
+        if cuts is not None and k < len(subs) - 1 and text and not _ends_sentence(text):
+            s["translation_overflow"] = _overflow(tr[cuts[k]:].lstrip())
+
+
+def _slices(subs: list[dict], tr: str):
+    """Each short segment's slice of `tr` (None where empty), and where each slice ends in `tr`."""
+    if len(subs) == 1:
+        cuts = [len(tr)]
+    else:
+        have = [s.get("translation") for s in subs]
+        if tr == " ".join(t for t in have if t):  # the segments' own translations, joined: keep their cuts
+            cuts, pos = [], 0
+            for t in have:
+                if t:
+                    pos += len(t)
+                    cuts.append(pos)
+                    pos += 1  # the space that joins it to the next
+                else:
+                    cuts.append(max(pos - 1, 0))
+        else:
+            cuts = _aligned_cuts(subs, tr)
+    cuts[-1] = len(tr)
+    starts = [0] + cuts[:-1]
+    return [tr[a:b].strip() or None for a, b in zip(starts, cuts)], cuts
+
+
+def _aligned_cuts(subs: list[dict], tr: str) -> list[int]:
+    """Where each short segment ends in `tr`, given the source text the segments make up. The source is cut
+    at the end of each segment, and that position is matched in `tr` by sentence (see _aligner)."""
+    parts, spans, pos = [], [], 0
+    for s in subs:
+        text = (s.get("text") or "").strip()
+        if not text:
+            spans.append(None)
+            continue
+        if parts:
+            pos += 1  # the space merge_chunks joins the segments with
+        spans.append(pos + len(text))
+        parts.append(text)
+        pos += len(text)
+    at = _aligner(" ".join(parts), tr)
+    cuts, last = [], 0
+    for end in spans:
+        if end is not None:
+            last = max(last, at(end))
+        cuts.append(last)
+    return cuts
+
+
+def _aligner(src: str, tgt: str):
+    """A function from a position in `src` to the matching position in `tgt`. The sentences of both texts pair
+    up in order, sentence j of `src` with the target sentence at the same share of the count, so the alignment
+    starts again at every sentence end. Inside a sentence the position keeps its share of the sentence, moved
+    to the nearest space so no word is cut."""
+    S, T = _bounds(src), _bounds(tgt)
+    n, m = len(S) - 1, len(T) - 1
+
+    def target_bound(j):
+        return T[round(j * m / n)]
+
+    def at(p):
+        j = bisect_right(S, p) - 1
+        if j >= n:
+            return T[-1]
+        if p == S[j]:
+            return target_bound(j)
+        lo, hi = target_bound(j), target_bound(j + 1)
+        share = (p - S[j]) / (S[j + 1] - S[j])
+        return _snap(tgt, lo + round(share * (hi - lo)), lo, hi)
+
+    return at
+
+
+def _bounds(text: str) -> list[int]:
+    """Where the sentences of `text` begin and end: 0, the end of each sentence (after its closing quotes or
+    brackets), and the length of the text. Always at least two positions."""
+    ends = {0, len(text)}
+    for i, ch in enumerate(text):
+        if ch in SENTENCE_END and not _is_inner_dot(text, i):
+            end = i + 1
+            while end < len(text) and text[end] in CLOSERS:
+                end += 1
+            ends.add(end)
+    bounds = sorted(ends)
+    return bounds if len(bounds) > 1 else bounds * 2
+
+
+def _snap(text: str, pos: int, lo: int, hi: int) -> int:
+    """`pos`, moved to the nearest space within [lo, hi], or `pos` itself when there is none."""
+    for d in range(hi - lo + 1):
+        for q in (pos - d, pos + d):
+            if lo <= q <= hi and q < len(text) and text[q] == " ":
+                return q
+    return pos
+
+
+def _ends_sentence(text: str) -> bool:
+    """Whether the text ends with a sentence-ending mark, before any closing quotes or brackets."""
+    t = text.rstrip().rstrip("".join(CLOSERS))
+    return bool(t) and t[-1] in SENTENCE_END
+
+
+def _overflow(rem: str) -> str | None:
+    """The start of the next segment's translation, shown dimmed after a segment that ends mid-sentence: up to
+    the first punctuation mark when it is within OVERFLOW_CHARS, else the first OVERFLOW_CHARS cut at a word."""
+    for i, ch in enumerate(rem[:OVERFLOW_CHARS]):
+        if (ch in SENTENCE_END or ch in CLAUSE) and not _is_inner_dot(rem, i):
+            end = i + 1
+            while end < len(rem) and rem[end] in CLOSERS:
+                end += 1
+            if end <= OVERFLOW_CHARS:
+                return rem[:end].strip() or None
+            break
+    if len(rem) <= OVERFLOW_CHARS:
+        return rem.strip() or None
+    head = rem[:OVERFLOW_CHARS]
+    space = head.rfind(" ")
+    if space > 0:
+        head = head[:space]
+    return head.rstrip() + "…"
+
+
+def _split_text(text: str, max_chars: int = MAX_BATCH_CHARS) -> list[str]:
+    """`text` as pieces of at most max_chars, cut after the last sentence-ending mark that fits, else the last
+    clause mark, else the last space (closing quotes / brackets stay on the left); a text that fits is kept whole."""
+    pieces = []
+    text = text.strip()
+    while len(text) > max_chars:
+        cut = _cut_point(text, max_chars)
+        pieces.append(text[:cut].strip())
+        text = text[cut:].strip()
+    if text:
+        pieces.append(text)
+    return pieces or [text]
+
+
+def _cut_point(text, max_chars) -> int:
+    for marks in (SENTENCE_END, CLAUSE):
+        cuts = []
+        for i in range(min(max_chars, len(text))):
+            if text[i] in marks and not _is_inner_dot(text, i):
+                c = i + 1
+                while c < len(text) and text[c] in CLOSERS and c < max_chars:
+                    c += 1
+                if c <= max_chars and text[:c].strip() and text[c:].strip():
+                    cuts.append(c)
+        if cuts:
+            return max(cuts)
+    spaces = [i for i in range(1, min(max_chars, len(text) - 1) + 1) if text[i].isspace() and text[:i].strip()]
+    return max(spaces) if spaces else max_chars
+
+
+def _is_inner_dot(text, i) -> bool:
+    """A "." that doesn't end a sentence: a decimal point (3.5), or after a lone Latin letter (an initial)."""
+    if text[i] != ".":
+        return False
+    if 0 < i < len(text) - 1 and text[i - 1].isdigit() and text[i + 1].isdigit():
+        return True
+    return i > 0 and text[i - 1].isascii() and text[i - 1].isalpha() and (i == 1 or not text[i - 2].isalpha())
+
+
+def _batches(items):
+    """Consecutive items packed up to MAX_BATCH_CHARS / MAX_BATCH_CHUNKS."""
     batch, size = [], 0
-    for c in chunks:
-        n = len(c["text"])
+    for item in items:
+        n = len(item["text"])
         if batch and (size + n > MAX_BATCH_CHARS or len(batch) >= MAX_BATCH_CHUNKS):
             yield batch
             batch, size = [], 0
-        batch.append(c)
+        batch.append(item)
         size += n
     if batch:
         yield batch
+
+
+def _assemble(chunks, pieces):
+    """Join each chunk's translated pieces (`pieces[chunk id]`), in order, into chunk["translation"]; a piece that
+    failed fails the chunk."""
+    for c in chunks:
+        ps = pieces[c["id"]]
+        if c.get("translation") is not None:
+            continue
+        error = next((p["error"] for p in ps if p.get("error")), None)
+        if error:
+            c["translation_error"] = error
+        elif all(p.get("translation") is not None for p in ps):
+            c["translation"] = " ".join(p["translation"] for p in ps)
 
 
 def _translate_batch(batch, langs, key, stats):
@@ -129,7 +340,7 @@ def _translate_batch(batch, langs, key, stats):
     if len(batch) == 1:
         text = _one_line(batch[0]["text"])
     else:
-        text = "\n\n".join(f"[{i}] {_one_line(c['text'])}" for i, c in enumerate(batch, 1))
+        text = "\n\n".join(f"[{i}] {_one_line(p['text'])}" for i, p in enumerate(batch, 1))
 
     try:
         out, truncated = _request(text, langs, key, stats)
@@ -140,19 +351,19 @@ def _translate_batch(batch, langs, key, stats):
         raise
     except BatchError as exc:
         if len(batch) == 1:
-            batch[0]["translation_error"] = str(exc)
+            batch[0]["error"] = str(exc)
             return
         mid = len(batch) // 2
         _translate_batch(batch[:mid], langs, key, stats)
         _translate_batch(batch[mid:], langs, key, stats)
         return
     except Exception as exc:  # retries exhausted or a request error splitting won't fix
-        for c in batch:
-            c["translation_error"] = str(exc)
+        for p in batch:
+            p["error"] = str(exc)
         return
 
-    for c, part in zip(batch, parts):
-        c["translation"] = part
+    for p, part in zip(batch, parts):
+        p["translation"] = part
 
 
 def _one_line(text):

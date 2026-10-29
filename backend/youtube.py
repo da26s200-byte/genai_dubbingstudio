@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import threading
 import time
 import uuid
@@ -168,13 +169,20 @@ def _fetch(fetch_id: str, link: str, height: int, ffmpeg_bin: str, start_s: floa
             raise RuntimeError(f"that's {length / 60:.0f} min; at most {MAX_SECONDS // 60} min can be downloaded"
                                " at once, so pick a shorter part")
 
-        # video and audio come as separate downloads, except for a part: ffmpeg fetches and cuts both at once
-        streams = {"n": 1 if section else len(info.get("requested_formats") or [1]), "done": 0}
+        _set(fetch_id, status="downloading", title=info.get("title") or "YouTube video", duration=duration,
+             section=section, height_got=info.get("height"))
+        if section:
+            _download_part(fetch_id, info, section)
+            _set(fetch_id, status="ready", percent=100, filename="video.mp4")
+            return
+
+        # video and audio come as separate downloads
+        streams = {"n": len(info.get("requested_formats") or [1]), "done": 0}
 
         def hook(d):
             if fetches.get(fetch_id, {}).get("status") == "discarded":
                 raise Cancelled()
-            # each stream is counted from 0 to 100; ffmpeg (a part) only reports when it's finished
+            # each stream is counted from 0 to 100
             total = d.get("total_bytes") or d.get("total_bytes_estimate")
             frac = 0.0
             if d["status"] == "finished":
@@ -195,20 +203,6 @@ def _fetch(fetch_id: str, link: str, height: int, ffmpeg_bin: str, start_s: floa
             "socket_timeout": 30,
             "retries": 3,
         }
-        if section:  # only this part is fetched (ffmpeg seeks into the stream), re-encoded for an exact cut
-            if not NET_FFMPEG_BIN:
-                raise RuntimeError("downloading a part needs a system ffmpeg (apt install ffmpeg, or set"
-                                   " YT_FFMPEG_BIN); the bundled one can't read from the web")
-            opts["download_ranges"] = yt_dlp.utils.download_range_func(None, [tuple(section)])
-            opts["force_keyframes_at_cuts"] = True
-            opts["ffmpeg_location"] = NET_FFMPEG_BIN
-            # yt-dlp checks for ffmpeg before a part without looking at ffmpeg_location, only at this context
-            # variable (set by its CLI) or PATH. Threads start with a fresh context, so this only affects this
-            # download.
-            from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
-            FFmpegPostProcessor._ffmpeg_location.set(NET_FFMPEG_BIN)
-        _set(fetch_id, status="downloading", title=info.get("title") or "YouTube video", duration=duration,
-             section=section, height_got=info.get("height"))
         with yt_dlp.YoutubeDL(opts) as ydl:
             ydl.download([link])
 
@@ -222,6 +216,51 @@ def _fetch(fetch_id: str, link: str, height: int, ffmpeg_bin: str, start_s: floa
         if _dir(fetch_id).is_dir():
             _wipe_files(fetch_id)
         _set(fetch_id, status="error", error=_clean(exc))
+
+
+def _download_part(fetch_id: str, info: dict, section: list[float]):
+    """Fetch only `section` of the video into video.mp4: ffmpeg seeks into each stream (range requests), so only
+    that part is downloaded, and re-encodes it for an exact cut. We run ffmpeg ourselves rather than through
+    yt-dlp's download_ranges, which waits for it without any progress, so that its -progress output (how far
+    into the part it is) can drive `percent`."""
+    if not NET_FFMPEG_BIN:
+        raise RuntimeError("downloading a part needs a system ffmpeg (apt install ffmpeg, or set"
+                           " YT_FFMPEG_BIN); the bundled one can't read from the web")
+    start_s, stop = section
+    length = stop - start_s
+    formats = info.get("requested_formats") or [info]  # video + audio, or one stream with both
+    args = [NET_FFMPEG_BIN, "-y", "-hide_banner", "-nostdin", "-loglevel", "error", "-progress", "pipe:1"]
+    for fmt in formats:
+        if not re.match(r"https?://", fmt.get("url") or ""):
+            raise RuntimeError("this video's streams can't be cut while downloading; pick the whole video")
+        headers = fmt.get("http_headers") or info.get("http_headers")
+        if headers:
+            args += ["-headers", "".join(f"{k}: {v}\r\n" for k, v in headers.items())]
+        args += ["-rw_timeout", "30000000", "-ss", str(start_s), "-t", str(length), "-i", fmt["url"]]
+    if len(formats) > 1:
+        for i in range(len(formats)):
+            args += ["-map", f"{i}:0"]
+    part = _dir(fetch_id) / "video.mp4.part"
+    args += ["-f", "mp4", str(part)]
+
+    with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True) as proc:
+        try:
+            # key=value lines, a block about every 0.5 s; out_time_us is how much of the part is written
+            for line in proc.stdout:
+                if fetches.get(fetch_id, {}).get("status") == "discarded":
+                    raise Cancelled()
+                key, _, value = line.strip().partition("=")
+                if key == "out_time_us" and value.isdigit():
+                    _set(fetch_id, persist=False, percent=round(100 * min(int(value) / 1e6 / length, 1.0), 1))
+        except BaseException:
+            proc.kill()
+            raise
+        err = proc.stderr.read().strip()  # small: only errors are logged
+        code = proc.wait()
+    if code != 0:
+        raise RuntimeError(f"ffmpeg couldn't download the part: {err.splitlines()[-1] if err else f'exit {code}'}")
+    part.replace(_dir(fetch_id) / "video.mp4")
 
 
 def _clean(exc: Exception) -> str:

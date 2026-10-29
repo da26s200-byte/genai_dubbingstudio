@@ -92,9 +92,11 @@ PAGE = """<!doctype html>
   .clip { border-top: 1px solid #ccc; padding: .6rem 0; }
   .clip small { color: #666; }
   #err { color: #b00020; }
+  #count { color: #666; font-size: .85rem; }
 </style>
 <h1>Bodhan TTS demo</h1>
 <textarea id="text" placeholder="Enter text"></textarea>
+<div id="count">0 chars</div>
 <div class="row">
   <select id="lang"></select>
   <select id="voice"></select>
@@ -120,12 +122,15 @@ fetch("/options").then(r => r.json()).then(o => {
   fillVoices();
 });
 $("lang").onchange = fillVoices;
+// characters as the server counts them (Python len of the trimmed text)
+const chars = t => [...t.trim()].length;
+$("text").oninput = () => { $("count").textContent = `${chars($("text").value)} chars`; };
 const esc = t => t.replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
 function loadHistory() {
   fetch("/history").then(r => r.json()).then(clips => {
     $("history").innerHTML = clips.map(c => `<div class="clip">
       <div>${esc(c.text)}</div>
-      <small>${c.lang} · ${c.voice}${c.style ? " · " + esc(c.style) : ""} · ${c.duration == null ? "?" : c.duration.toFixed(2)} s · ${new Date(c.created * 1000).toLocaleString()}</small>
+      <small>${c.lang} · ${c.voice}${c.style ? " · " + esc(c.style) : ""} · ${chars(c.text)} chars · ${c.duration == null ? "?" : c.duration.toFixed(2)} s · ${new Date(c.created * 1000).toLocaleString()}</small>
       <audio controls preload="none" src="/clips/${c.id}.wav"></audio></div>`).join("") || "<small>None yet.</small>";
   });
 }
@@ -143,7 +148,7 @@ $("go").onclick = async () => {
     $("player").src = `/clips/${data.id}.wav`;
     $("player").hidden = false;
     $("player").play();
-    $("info").textContent = data.duration == null ? "" : `Clip length: ${data.duration.toFixed(2)} s`;
+    $("info").textContent = data.duration == null ? "" : `Clip length: ${data.duration.toFixed(2)} s · ${chars(data.text)} chars`;
     loadHistory();
   } catch (e) {
     $("err").textContent = e.message; $("info").textContent = "";

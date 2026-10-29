@@ -24,7 +24,7 @@ except ImportError:
     from asr import BACKOFF, MAX_WAIT, RETRIES, RETRY_AFTER_MAX
 
 API_URL = "https://openrouter.ai/api/v1/chat/completions"
-MODEL = "google/gemma-4-31b-it"
+MODEL = "google/gemini-3.5-flash-lite"
 TIMEOUT = 180  # seconds per request
 MAX_OUTPUT_TOKENS = 8000  # a reply cut off at this length counts as failed (the window is split)
 
@@ -157,10 +157,11 @@ def max_chars(chunk: dict, lang: str) -> int:
 
 def set_translation(chunk: dict, text: str):
     """Change a chunk's translation. A TTS clip made before tts_text was stored is marked as made from the old
-    text, so the next dub redoes it."""
+    text, so the next dub redoes it. The short segments get their slices of the new text."""
     if chunk.get("tts_file"):
         chunk.setdefault("tts_text", chunk.get("translation"))
     chunk["translation"] = text
+    translate.map_sub_translations(chunk)  # the short segments' slices follow
 
 
 def review_chunks(

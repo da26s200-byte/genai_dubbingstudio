@@ -1,9 +1,11 @@
+import io
 import json
 import time
 import wave
 from itertools import zip_longest
 from pathlib import Path
 
+import numpy as np
 import requests
 
 try:
@@ -16,6 +18,21 @@ except ImportError:
 API_URL = "https://api.bodhan.ai/v1/audio/speech"
 MODEL = "indic-speak"
 TIMEOUT = 120  # seconds per request
+
+# The API reads text over this many characters badly, so longer text is split and its clips joined
+MAX_TTS_CHARS = 200
+MIN_SPLIT_CHARS = 40  # minimum left-piece length when searching backward for punctuation
+SENTENCE_PAUSE_S = 0.18  # silence inserted at sentence-ending punctuation splits
+CLAUSE_PAUSE_S = 0.09  # silence inserted at clause punctuation splits
+SENTENCE_END = set("।॥.?!۔؟᱾᱿꯫…")  # danda, double danda, Latin, Urdu, Ol Chiki, Meitei Mayek
+CLAUSE = set(",;:،؛—–")
+CLOSERS = set("\"'”’)]")  # quotes / brackets right after a mark stay with the left piece
+# Joining pieces: edge silence is always trimmed (as dubbing's cadence trim); then a fixed pause is put at a
+# split at punctuation, or the pieces are crossfaded when it was between words
+SILENCE_DB = -35.0  # frames this far below the clip's 95th-percentile RMS are silent
+SILENCE_FRAME = 0.01  # seconds per RMS frame
+EDGE_PAD_S = 0.02  # silence kept at each trimmed edge
+CROSSFADE_S = 0.01
 
 FALLBACK_LANG = "hi"  # voice pool for target languages without their own voices (English)
 
@@ -173,7 +190,7 @@ def synthesize_chunks(
                 continue
             voice = voices[c["speaker"]]
             try:
-                audio = _request(text, voice, instructions, key)
+                audio = _synthesize(text, voice, instructions, key)
             except FatalTTSError:
                 raise
             except Exception as exc:
@@ -202,6 +219,124 @@ def _duration(path: Path):
             return round(w.getnframes() / w.getframerate(), 3)
     except (wave.Error, EOFError):
         return None
+
+
+def _synthesize(text, voice, instructions, key) -> bytes:
+    """WAV bytes for `text`. Text over MAX_TTS_CHARS is split (`_split`), each piece requested on its own and
+    the clips joined back into one (`_join`). Any piece failing fails the whole text."""
+    pieces = _split(text.strip())
+    if len(pieces) == 1:
+        return _request(text, voice, instructions, key)
+    clips = [_request(p, voice, instructions, key) for p, _ in pieces]
+    return _join(clips, [kind for _, kind in pieces[:-1]])
+
+
+def _split(text) -> list[tuple[str, str]]:
+    """Greedy pieces of at most MAX_TTS_CHARS: returns [(piece, split_kind), ...], where split_kind is how the
+    split after the piece was made: 'sentence', 'clause' or 'word' (the last piece's is 'none')."""
+    pieces = []
+    text = text.strip()
+    while len(text) > MAX_TTS_CHARS:
+        cut, kind = _split_point(text)
+        pieces.append((text[:cut].strip(), kind))
+        text = text[cut:].strip()
+    if text:
+        pieces.append((text, "none"))
+    return pieces
+
+
+def _split_point(text) -> tuple[int, str]:
+    """Where to cut the start of `text` (longer than MAX_TTS_CHARS) and the kind of cut: after the sentence-ending
+    mark closest to MAX_TTS_CHARS, else after the closest clause mark (both at least MIN_SPLIT_CHARS in, closing
+    quotes / brackets kept on the left); else at the last space that fits; else (no space) at MAX_TTS_CHARS."""
+    for kind, marks in (("sentence", SENTENCE_END), ("clause", CLAUSE)):
+        cuts = []
+        for i in range(MIN_SPLIT_CHARS, MAX_TTS_CHARS):
+            if text[i] in marks and not _is_inner_dot(text, i):
+                c = i + 1
+                while c < len(text) and text[c] in CLOSERS and c < MAX_TTS_CHARS:
+                    c += 1
+                if c <= MAX_TTS_CHARS and text[:c].strip() and text[c:].strip():
+                    cuts.append(c)
+        if cuts:
+            return max(cuts), kind
+    for i in range(MAX_TTS_CHARS, 0, -1):
+        if text[i].isspace() and text[:i].strip() and text[i:].strip():
+            return i, "word"
+    return MAX_TTS_CHARS, "word"
+
+
+def _is_inner_dot(text, i) -> bool:
+    """A "." that doesn't end a sentence: a decimal point (3.5), or after a lone Latin letter (an initial)."""
+    if text[i] != ".":
+        return False
+    if 0 < i < len(text) - 1 and text[i - 1].isdigit() and text[i + 1].isdigit():
+        return True
+    return i > 0 and text[i - 1].isascii() and text[i - 1].isalpha() and (i == 1 or not text[i - 2].isalpha())
+
+
+def _join(clips, kinds) -> bytes:
+    """One WAV from the pieces' clips. At every boundary (`kinds[k]`, between clip k and k+1) the trailing silence
+    of the left clip and the leading silence of the right one are trimmed to EDGE_PAD_S. Then, after a sentence
+    split, SENTENCE_PAUSE_S of silence is put between the clips; after a clause split, CLAUSE_PAUSE_S; after a
+    split between words, the two are crossfaded over CROSSFADE_S, so the words don't get a pause the original
+    sentence doesn't have."""
+    arrays, params = [], None
+    for wav in clips:
+        with wave.open(io.BytesIO(wav), "rb") as w:
+            p = (w.getnchannels(), w.getsampwidth(), w.getframerate())
+            frames = w.readframes(w.getnframes())
+        if p[1] != 2:
+            raise RuntimeError(f"Bodhan TTS returned {8 * p[1]}-bit audio, expected 16-bit")
+        if params and p != params:
+            raise RuntimeError(f"Bodhan TTS pieces differ in format: {params} vs {p}")
+        params = p
+        arrays.append(np.frombuffer(frames, dtype=np.int16).reshape(-1, p[0]).astype(np.float32))
+    channels, _, sr = params
+    for k in range(len(arrays) - 1):
+        arrays[k] = _trim_silence(arrays[k], sr, end=True)
+        arrays[k + 1] = _trim_silence(arrays[k + 1], sr, start=True)
+    pauses = {"sentence": SENTENCE_PAUSE_S, "clause": CLAUSE_PAUSE_S}
+    out = arrays[0]
+    for k, x in enumerate(arrays[1:]):
+        if kinds[k] in pauses:
+            gap = np.zeros((int(round(sr * pauses[kinds[k]])), channels), dtype=np.float32)
+            out = np.concatenate([out, gap, x])
+            continue
+        n = min(int(sr * CROSSFADE_S), len(out), len(x))
+        if n:
+            fade = np.linspace(0.0, 1.0, n, dtype=np.float32)[:, None]
+            out = np.concatenate([out[:-n], out[-n:] * (1 - fade) + x[:n] * fade, x[n:]])
+        else:
+            out = np.concatenate([out, x])
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(channels)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(np.clip(np.round(out), -32768, 32767).astype(np.int16).tobytes())
+    return buf.getvalue()
+
+
+def _trim_silence(x, sr, start=False, end=False):
+    """`x` (samples × channels) with its leading and/or trailing silence cut to EDGE_PAD_S, at whole
+    SILENCE_FRAME frames. Silent: frame RMS below the 95th-percentile frame's plus SILENCE_DB. A clip with no
+    speech found is returned as it is."""
+    hop = int(round(sr * SILENCE_FRAME))
+    n = len(x) // hop
+    if not n:
+        return x
+    rms = np.sqrt((x[: n * hop] ** 2).reshape(n, -1).mean(axis=1))
+    top = float(np.percentile(rms, 95))
+    idx = np.flatnonzero(rms >= top * 10 ** (SILENCE_DB / 20)) if top > 0 else []
+    if not len(idx):
+        return x
+    pad = int(round(EDGE_PAD_S / SILENCE_FRAME))
+    a = max(idx[0] - pad, 0) * hop if start else 0
+    b = min(idx[-1] + 1 + pad, n) * hop if end else len(x)
+    if end and b == n * hop:  # speech runs to the last whole frame: keep the partial frame after it too
+        b = len(x)
+    return x[a:b]
 
 
 def _request(text, voice, instructions, key) -> bytes:

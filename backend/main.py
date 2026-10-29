@@ -553,6 +553,14 @@ def process_source(job_id: str, upload_path: Path, jdir: Path, language: str, ta
         jdir, chunks, language,
         progress=_progress(job_id, chunks, "asr_done", lambda c: c.get("text") is not None or c.get("error")),
     )
+    (jdir / "chunks_asr_raw.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
+    try:  # the short segments first, so each keeps its own punctuated text after the merge
+        asr.punctuate_chunks(jdir, chunks, language)
+    except Exception:  # no OpenRouter key or a failed request: the transcripts stay as they are
+        pass
+    chunks = asr.merge_chunks(chunks)
+    (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
+    asr_failed = sum(1 for c in chunks if c.get("error"))
     asr_elapsed = time.perf_counter() - start
 
     meta = {
