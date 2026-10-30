@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
+from scipy.ndimage import minimum_filter1d
 
 DUB_SR = 24000  # TTS output rate; clips are fitted and laid out at this rate
 OUT_SR = 44100  # final mix rate, the same as audio.wav / bg_noise.wav
@@ -15,6 +16,9 @@ GAIN_RANGE = (0.25, 4.0)  # loudness match to the original speaker is clamped to
 GAP_GAIN = 1.0  # the original vocals (laughter, cheers, reactions) outside every segment are mixed back at this gain; 0 = off
 GAP_GUARD = 0.05  # s kept clear of each segment's span, so the original speech at its edges doesn't leak in
 GAP_FADE = 0.05  # s: the mixed-back vocals fade in and out over this at the edges of a gap (< 2 * GAP_GUARD)
+LIMIT_CEILING = 0.97  # the final mix never peaks above this ...
+LIMIT_HOLD_S = 0.02  # ... its gain drops over this window around each peak (look-ahead) ...
+LIMIT_SMOOTH_S = 0.01  # ... and is smoothed over this, so only the samples near a peak get quieter (< LIMIT_HOLD_S)
 
 
 @dataclass
@@ -220,6 +224,24 @@ def _gap_mask(chunks, n: int) -> np.ndarray:
     return ((csum[hi] - csum[lo]) / np.maximum(hi - lo, 1)).astype(np.float32)
 
 
+def _limit(mix: np.ndarray) -> np.ndarray:
+    """Look-ahead peak limiter on a (n, 2) mix at OUT_SR: the gain each sample needs to stay under LIMIT_CEILING,
+    min-filtered over LIMIT_HOLD_S and averaged over LIMIT_SMOOTH_S. The average only sees values within the
+    hold window, so it never exceeds the gain a peak needs; away from peaks the gain is 1."""
+    if not len(mix):
+        return mix
+    need = np.minimum(1.0, LIMIT_CEILING / np.maximum(np.abs(mix).max(axis=1), 1e-9)).astype(np.float32)
+    if need.min() >= 1.0:
+        return mix
+    gain = minimum_filter1d(need, size=max(int(LIMIT_HOLD_S * OUT_SR), 1), mode="nearest")
+    w = max(int(LIMIT_SMOOTH_S * OUT_SR), 1)
+    n = len(gain)
+    csum = np.concatenate([[0.0], np.cumsum(gain, dtype=np.float64)])  # moving average over w samples
+    lo, hi = np.clip(np.arange(n) - w // 2, 0, n), np.clip(np.arange(n) + w - w // 2, 0, n)
+    gain = ((csum[hi] - csum[lo]) / np.maximum(hi - lo, 1)).astype(np.float32)
+    return mix * gain[:, None]
+
+
 def _mix_and_mux(jdir: Path, out_dir: Path, track, video_path: Path | None, ffmpeg_bin: str, chunks: list[dict]):
     """24 kHz mono dub track -> 44.1 kHz stereo, mixed with bg_noise.wav and, outside every segment, the original
     vocals (laughter and reactions the speech-only dub would drop; GAP_GAIN): dubbed_vocals.wav (the dub alone),
@@ -234,9 +256,7 @@ def _mix_and_mux(jdir: Path, out_dir: Path, track, video_path: Path | None, ffmp
     if GAP_GAIN:
         vocals = _decode(ffmpeg_bin, jdir / "vocals.wav", OUT_SR, 2)[:n]
         mix[: len(vocals)] += GAP_GAIN * vocals * _gap_mask(chunks, n)[: len(vocals), None]
-    peak = float(np.abs(mix).max()) if len(mix) else 0.0
-    if peak > 0.99:  # scale the whole mix down rather than clip
-        mix *= 0.99 / peak
+    mix = _limit(mix)
 
     _write_wav(out_dir / "dubbed_vocals.wav", dub, OUT_SR)
     _write_wav(out_dir / "dubbed_audio.wav", mix, OUT_SR)

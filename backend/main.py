@@ -45,6 +45,11 @@ MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
 FFMPEG_BIN = imageio_ffmpeg.get_ffmpeg_exe()
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 SEPARATOR_MODEL = DEFAULT_MODEL  # melband-roformer-kim-vocals
+# second pass on the vocals stem: kim files cheering, laughter and part of the clapping under vocals, so they'd
+# be replaced by the dub; this model pulls that crowd sound out of the vocals and it goes back into bg_noise
+CROWD_MODEL = "roformer-model-mel-roformer-crowd-aufr33-viperx"
+CROWD_SEPARATION = True  # False: vocals.wav is kim's output as is (A/B tests)
+CROWD_OVERLAP = 2  # windows averaged per sample; its config says 4, which doubles the pass for little gain (kim uses 2)
 SEPARATOR_BATCH_SIZE = 4  # 8 s chunks processed per forward pass (keeps peak VRAM < 5 GB)
 
 # TF32 for float32 matrix multiplies: faster on Ampere and newer GPUs, with a negligible effect on
@@ -80,22 +85,21 @@ RUNNING = {
     "translating", "synthesizing", "dubbing",
 }
 
-_separator: tuple[torch.nn.Module, ConfigDict] | None = None
+_separators: dict[str, tuple[torch.nn.Module, ConfigDict]] = {}
 _separator_lock = threading.Lock()  # a request arriving during the warm-up waits for it, not a second load
 
 
-def get_separator() -> tuple[torch.nn.Module, ConfigDict]:
-    """(model, config) for Mel-Band RoFormer (melband-roformer-kim-vocals), loaded once onto DEVICE with
-    SDPA flash attention enabled on all modern GPUs."""
-    global _separator
+def get_separator(name: str = SEPARATOR_MODEL) -> tuple[torch.nn.Module, ConfigDict]:
+    """(model, config) for a Mel-Band RoFormer checkpoint (SEPARATOR_MODEL or CROWD_MODEL), loaded once onto
+    DEVICE with SDPA flash attention enabled on all modern GPUs."""
     with _separator_lock:
-        if _separator is None:
-            ckpt_path, cfg_path = ensure_model_assets(
-                SEPARATOR_MODEL, models_dir=MODELS_DIR, download_missing=False
-            )
+        if name not in _separators:
+            ckpt_path, cfg_path = ensure_model_assets(name, models_dir=MODELS_DIR, download_missing=False)
             with open(cfg_path) as f:
                 config = ConfigDict(yaml.load(f, Loader=SafeLoaderWithTuple))
             config.model.flash_attn = True
+            if name == CROWD_MODEL:
+                config.inference.num_overlap = CROWD_OVERLAP
             model = get_model_from_config("mel_band_roformer", config)
             state = torch.load(ckpt_path, map_location="cpu", weights_only=True)
             model.load_state_dict(state)
@@ -110,13 +114,13 @@ def get_separator() -> tuple[torch.nn.Module, ConfigDict]:
             for est in model.mask_estimators:
                 est.register_forward_hook(lambda _m, _inp, out: out.float())
             model = model.to(DEVICE).eval()
-            _separator = (model, config)
-        return _separator
+            _separators[name] = (model, config)
+        return _separators[name]
 
 
 def _demix(model: torch.nn.Module, config: ConfigDict, mix: torch.Tensor) -> torch.Tensor:
     """Batched overlap-add inference for Mel-Band RoFormer on stereo float32 `mix` of shape (2, T).
-    Returns separated vocals of shape (2, T) on CPU."""
+    Returns the model's first stem (vocals for kim, crowd for the crowd model) of shape (2, T) on CPU."""
     C = getattr(config.inference, "chunk_size", None) or getattr(getattr(config, "audio", None), "chunk_size", 352800)
     N = config.inference.num_overlap
     step = C // N
@@ -182,13 +186,14 @@ def _demix(model: torch.nn.Module, config: ConfigDict, mix: torch.Tensor) -> tor
 
 
 def _warm_up_separator():
-    """Load Mel-Band RoFormer and run it once on one window of noise, so the model load, CUDA
-    initialisation and first-use kernel setup are done before the first video."""
+    """Load Mel-Band RoFormer (and the crowd model) and run each once on one window of noise, so the model
+    load, CUDA initialisation and first-use kernel setup are done before the first video."""
     start = time.perf_counter()
     try:
-        model, config = get_separator()
-        sr = getattr(config.model, "sample_rate", 44100)
-        _demix(model, config, torch.randn(2, sr * 8) * 0.05)
+        for name in [SEPARATOR_MODEL] + ([CROWD_MODEL] if CROWD_SEPARATION else []):
+            model, config = get_separator(name)
+            sr = getattr(config.model, "sample_rate", 44100)
+            _demix(model, config, torch.randn(2, sr * 8) * 0.05)
         print(f"Mel-Band RoFormer warm-up done in {time.perf_counter() - start:.1f}s", flush=True)
     except Exception as exc:  # not fatal: the first request then loads it as before
         print(f"Mel-Band RoFormer warm-up failed: {exc}", flush=True)
@@ -497,7 +502,9 @@ def extract_audio(video_path: Path, jdir: Path) -> Path:
 
 
 def separate(audio_path: Path, jdir: Path) -> Path:
-    """Mel-Band RoFormer: vocals.wav, and bg_noise.wav as (audio - vocals). Returns the vocals path."""
+    """Mel-Band RoFormer: vocals.wav, and bg_noise.wav as (audio - vocals). With CROWD_SEPARATION, the crowd
+    model then splits kim's vocals: its crowd stem (crowd.wav) is taken out of vocals.wav and so stays in
+    bg_noise.wav. Returns the vocals path."""
     model, config = get_separator()
     mix_np, sr = sf.read(str(audio_path), dtype="float32", always_2d=True)
     if mix_np.shape[1] == 1:
@@ -506,7 +513,13 @@ def separate(audio_path: Path, jdir: Path) -> Path:
         mix_np = mix_np[:, :2]
 
     mix = torch.from_numpy(mix_np.T)
-    vocals = _demix(model, config, mix).numpy().T
+    vocals = _demix(model, config, mix)
+    if CROWD_SEPARATION:
+        crowd_model, crowd_config = get_separator(CROWD_MODEL)
+        crowd = _demix(crowd_model, crowd_config, vocals)
+        vocals = vocals - crowd
+        sf.write(str(jdir / "crowd.wav"), crowd.numpy().T, sr, subtype="PCM_16")
+    vocals = vocals.numpy().T
     bg = mix_np - vocals
 
     vocals_path = jdir / "vocals.wav"

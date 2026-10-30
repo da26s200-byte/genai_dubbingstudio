@@ -2,8 +2,8 @@
 pauses (cuts.py), then stop and wait for the user; on request, ASR, with every segment published as soon as its
 transcript comes back (failed ones tried once more a few minutes later), then Gemma judges every cut between two
 segments of one speaker and the cuts it joins are merged, the merged chunks are punctuated, then (if a target
-language was picked) batched translation, published batch by batch; on request, a check of the translations by an
-LLM (review.py) that rewrites the ones that would run long or read wrongly; on request, a dub: TTS per segment
+language was picked) batched translation, published batch by batch, then a check of the translations by an
+LLM (review.py) that rewrites the ones that would run long or read wrongly (run again on request); on request, a dub: TTS per segment
 with the voices the user picked, each chunk fitted on its own (dubbing.FIT_DESCRIPTION), mixed with the
 background; on request, lip-sync of the dubbed video (lipsync/, see lipsync_plan.md). Every finished step is
 saved, so past runs reopen where they stopped without redoing anything.
@@ -197,14 +197,11 @@ def _segments(chunks: list[dict]) -> list[dict]:
 
 def _sub_review(c: dict, s: dict) -> dict | None:
     """The check's result for the merged chunk `c`, as seen from its segment `s`: "reviewed" is the segment's
-    slice of the edit, and "using_edit" whether the chunk has the edit (rather than the translation before)."""
+    slice of the edit."""
     r = c.get("review")
-    if not r:
+    if not r or s is c:
         return r
-    using = bool(r.get("changed")) and c.get("translation") == r.get("reviewed")
-    if s is c:
-        return {**r, "using_edit": using}
-    return {**r, "reviewed": s.get("translation_reviewed"), "using_edit": using}
+    return {**r, "reviewed": s.get("translation_reviewed")}
 
 
 def _find(chunks: list[dict], seg_id: int):
@@ -715,9 +712,9 @@ def set_review_prompt(run_id: str, body: dict = Body(default={})):
 
 @router.post("/runs/{run_id}/review")
 def review_run(run_id: str, body: dict = Body(default={})):
-    """The translation check, a stage of its own after translation (nothing runs it automatically). It reads the
-    translations with the run's system prompt (see PUT /review-prompt) and applies its edits, each of which can
-    be undone. Segments already checked keep their result, so this checks only the ones not checked yet or that
+    """The translation check, again: it runs on its own after every translation, and this retries or redoes it.
+    It reads the translations with the run's system prompt (see PUT /review-prompt) and applies its edits, each
+    of which can be undone. Segments already checked keep their result, so this checks only the ones not checked yet or that
     failed. With {"redo": true} every edit is undone first and all segments are checked again. A dubbed run
     keeps its dub, marked outdated if the check changed any translation."""
     jdir, info, chunks = _load(run_id)
@@ -734,33 +731,6 @@ def review_run(run_id: str, body: dict = Body(default={})):
     if not _claim(run_id, "reviewing"):
         raise HTTPException(status_code=409, detail="a step is already running for this run")
     _start(run_id, _review_only_step, jdir, info, chunks, bool(body.get("redo")))
-    return runs[run_id]
-
-
-@router.post("/runs/{run_id}/segments/{seg_id}/translation")
-def choose_translation(run_id: str, seg_id: int, body: dict = Body(default={})):
-    """For a segment the check edited: body {"use": "original"} puts back the translation from before the check,
-    {"use": "reviewed"} the check's edit. A dubbed run keeps its dub until it is dubbed again; then only the
-    segments whose text changed get new speech."""
-    use = body.get("use")
-    if use not in ("original", "reviewed"):
-        raise HTTPException(status_code=400, detail='use must be "original" or "reviewed"')
-    jdir, info, _ = _load(run_id)
-    if info.get("legacy"):
-        raise HTTPException(status_code=403, detail="earlier jobs are read-only in the studio")
-    with _lock:  # held throughout, so no step can start meanwhile
-        if runs.get(run_id, {}).get("status") in RUNNING:
-            raise HTTPException(status_code=409, detail="a step is already running for this run")
-        chunks = json.loads((jdir / "chunks.json").read_text())
-        c, _ = _find(chunks, seg_id)  # the check edits the whole merged chunk
-        if c is None:
-            raise HTTPException(status_code=404, detail="no segment with this id")
-        r = c.get("review") or {}
-        if not r.get("changed") or c.get("translation_original") is None:
-            raise HTTPException(status_code=409, detail="the check didn't edit this segment")
-        review.set_translation(c, c["translation_original"] if use == "original" else r["reviewed"])
-        (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
-    _set(run_id, segments=_segments(chunks))
     return runs[run_id]
 
 
@@ -1151,6 +1121,14 @@ def _translate_step(run_id: str, jdir: Path, info: dict, chunks: list[dict], tar
     _advance(info, "translated")
     _unstale(info, "translation")
     _save_info(jdir, info)
+    _set(run_id, **_record(run_id, info, chunks))
+
+    # the translation check runs at once on what was translated; POST /review retries or redoes it
+    before = {c["id"]: c.get("translation") for c in chunks}
+    _review_step(run_id, jdir, info, chunks)
+    if not clear and any(c.get("translation") != before[c["id"]] for c in chunks):  # see _review_only_step
+        _mark_stale(info, chunks, "dub", "lipsync")
+        _save_info(jdir, info)
     _set(run_id, **_record(run_id, info, chunks), status=info["stage"])
 
 

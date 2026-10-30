@@ -1878,8 +1878,10 @@ function renderAction(rec) {
     if (rec.target_language !== rec.language) addCheck(box, rec, checkFailed, unchecked);
     const dubbed = rec.stage === 'dubbed';
     if (dubbed) {
+      // a lip-sync that is done and current can only be redone in debug mode
+      const lipCurrent = rec.lipsync && !lipFailed && !(rec.stale || []).includes('lipsync');
       box.insertAdjacentHTML('beforeend', `
-        <div class="row">
+        <div class="row${lipCurrent ? ' dbg' : ''}">
           <p class="hint">Sync the speakers' mouths to the dub, where their face is on screen. Runs on one GPU, roughly 7× the video's length.</p>
           <button type="button" class="btn" id="lipsyncBtn">${lipFailed ? 'Retry lip-sync' : rec.lipsync ? 'Lip-sync again' : 'Lip-sync'}</button>
         </div>`);
@@ -1887,7 +1889,7 @@ function renderAction(rec) {
       if (lipFailed) addError(box, rec.error);
     }
     box.insertAdjacentHTML('beforeend', `
-      ${dubbed ? `<div class="row">
+      ${dubbed ? `<div class="row dbg">
         <p class="hint">Fit and mix the dub again from the speech already made (no API requests).</p>
         <button type="button" class="btn" id="refitBtn">Refit</button>
       </div>` : ''}
@@ -2186,7 +2188,7 @@ function addCheck(box, rec, failed, unchecked) {
   const checked = rec.segments.filter(s => s.review).length;
   const pending = failed + unchecked;
   const redo = total > 0 && !pending;
-  const model = ((rec.review && rec.review.model) || 'Gemma').split('/').pop();
+  const model = ((rec.review && rec.review.model) || 'gemini-3.5-flash-lite').split('/').pop();
   const state = !checked && !failed
     ? 'Not checked yet'
     : `${checked} of ${total} checked${failed ? ` · <span style="color:var(--danger)">${failed} failed</span>` : ''}`;
@@ -2496,7 +2498,7 @@ const ISSUE_NAMES = {
   wrong_gender: 'wrong gender',
 };
 
-// The translation check's result: issues, why, and (for an edit) the other version and a switch to it
+// The translation check's result: issues, why, and (for an edit) the translation from before it
 function fillReview(row, s, rec) {
   const el = row.querySelector('.seg-review');
   const r = s.review;
@@ -2516,21 +2518,8 @@ function fillReview(row, s, rec) {
   }
   el.hidden = !(r && r.issues && r.issues.length);
   if (el.hidden) return;
-  const usingEdit = r.using_edit ?? (r.changed && s.translation === r.reviewed);  // the edit is of the whole merged chunk
-  tag(r.changed ? (usingEdit ? 'Edited' : 'Original kept') : 'Flagged', r.changed ? 'edit' : 'warn');
+  tag(r.changed ? 'Edited' : 'Flagged', r.changed ? 'edit' : 'warn');
   for (const i of r.issues) tag(ISSUE_NAMES[i] || i);
-  if (r.changed && !rec.legacy) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'btn small';
-    btn.textContent = usingEdit ? 'Revert' : 'Use edit';
-    btn.title = usingEdit ? 'Put back the translation from before the check' : "Use the check's edit";
-    btn.addEventListener('click', e => {
-      e.stopPropagation();
-      chooseTranslation(btn, s.id, usingEdit ? 'original' : 'reviewed');
-    });
-    el.appendChild(btn);
-  }
   if (r.reason || r.note) {
     const why = document.createElement('span');
     why.className = 'reason';
@@ -2539,29 +2528,10 @@ function fillReview(row, s, rec) {
   }
   if (r.changed) {
     const alt = document.createElement('span');
-    alt.className = usingEdit ? 'alt' : 'alt edit';
-    alt.textContent = usingEdit ? s.translation_original : `Edit: ${r.reviewed}`;
-    alt.title = usingEdit ? 'Before the check' : "The check's edit";
+    alt.className = 'alt';
+    alt.textContent = s.translation_original;
+    alt.title = 'Before the check';
     el.appendChild(alt);
-  }
-}
-
-async function chooseTranslation(btn, segId, use) {
-  if (!current) return;
-  btn.disabled = true;
-  try {
-    const res = await fetch(`/v2/runs/${current.run_id}/segments/${segId}/translation`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ use }),
-    });
-    const rec = await readJson(res);
-    if (!res.ok) throw new Error(rec.detail || res.statusText);
-    showRecord(rec);
-    if (rec.stage === 'dubbed') toast('Dub again to hear the change');
-  } catch (err) {
-    toast('Could not change the translation: ' + err.message);
-    btn.disabled = false;
   }
 }
 
