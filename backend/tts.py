@@ -22,17 +22,17 @@ TIMEOUT = 120  # seconds per request
 # The API reads text over this many characters badly, so longer text is split and its clips joined
 MAX_TTS_CHARS = 200
 MIN_SPLIT_CHARS = 40  # minimum left-piece length when searching backward for punctuation
-SENTENCE_PAUSE_S = 0.18  # silence inserted at sentence-ending punctuation splits
-CLAUSE_PAUSE_S = 0.09  # silence inserted at clause punctuation splits
+SENTENCE_PAUSE_S = 0.6  # silence inserted at sentence-ending punctuation splits
+CLAUSE_PAUSE_S = 0.3  # silence inserted at clause punctuation splits
+WORD_PAUSE_S = 0.15  # silence inserted at splits between words (every join gets at least this much)
 SENTENCE_END = set("।॥.?!۔؟᱾᱿꯫…")  # danda, double danda, Latin, Urdu, Ol Chiki, Meitei Mayek
 CLAUSE = set(",;:،؛—–")
 CLOSERS = set("\"'”’)]")  # quotes / brackets right after a mark stay with the left piece
-# Joining pieces: edge silence is always trimmed (as dubbing's cadence trim); then a fixed pause is put at a
-# split at punctuation, or the pieces are crossfaded when it was between words
+# Joining pieces: edge silence is always trimmed (as dubbing's cadence trim); then a fixed pause is put between
+# them, by the kind of split
 SILENCE_DB = -35.0  # frames this far below the clip's 95th-percentile RMS are silent
 SILENCE_FRAME = 0.01  # seconds per RMS frame
 EDGE_PAD_S = 0.02  # silence kept at each trimmed edge
-CROSSFADE_S = 0.01
 
 FALLBACK_LANG = "hi"  # voice pool for target languages without their own voices (English)
 
@@ -277,10 +277,9 @@ def _is_inner_dot(text, i) -> bool:
 
 def _join(clips, kinds) -> bytes:
     """One WAV from the pieces' clips. At every boundary (`kinds[k]`, between clip k and k+1) the trailing silence
-    of the left clip and the leading silence of the right one are trimmed to EDGE_PAD_S. Then, after a sentence
-    split, SENTENCE_PAUSE_S of silence is put between the clips; after a clause split, CLAUSE_PAUSE_S; after a
-    split between words, the two are crossfaded over CROSSFADE_S, so the words don't get a pause the original
-    sentence doesn't have."""
+    of the left clip and the leading silence of the right one are trimmed to EDGE_PAD_S. Then silence is put
+    between the clips: SENTENCE_PAUSE_S after a sentence split, CLAUSE_PAUSE_S after a clause split and
+    WORD_PAUSE_S after a split between words, so no two clips run into each other."""
     arrays, params = [], None
     for wav in clips:
         with wave.open(io.BytesIO(wav), "rb") as w:
@@ -299,16 +298,8 @@ def _join(clips, kinds) -> bytes:
     pauses = {"sentence": SENTENCE_PAUSE_S, "clause": CLAUSE_PAUSE_S}
     out = arrays[0]
     for k, x in enumerate(arrays[1:]):
-        if kinds[k] in pauses:
-            gap = np.zeros((int(round(sr * pauses[kinds[k]])), channels), dtype=np.float32)
-            out = np.concatenate([out, gap, x])
-            continue
-        n = min(int(sr * CROSSFADE_S), len(out), len(x))
-        if n:
-            fade = np.linspace(0.0, 1.0, n, dtype=np.float32)[:, None]
-            out = np.concatenate([out[:-n], out[-n:] * (1 - fade) + x[:n] * fade, x[n:]])
-        else:
-            out = np.concatenate([out, x])
+        gap = np.zeros((int(round(sr * pauses.get(kinds[k], WORD_PAUSE_S))), channels), dtype=np.float32)
+        out = np.concatenate([out, gap, x])
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
         w.setnchannels(channels)

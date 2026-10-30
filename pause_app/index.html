@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pause Split</title>
+<style>
+  :root {
+    --bg: #f6f6f3; --card: #ffffff; --ink: #1d1d1b; --muted: #6b6b66; --line: #e2e1db;
+    --accent: #2f5bd3; --warn: #b35a00; --bad: #b3261e; --ok: #1f7a4d; --pause: #8a8a83;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161615; --card: #1f1f1d; --ink: #ecebe6; --muted: #9a9993; --line: #33332f;
+      --accent: #7b9bff; --warn: #e5a04a; --bad: #ff7a70; --ok: #5cc28d; --pause: #8a8a83;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 980px; margin: 0 auto; padding: 20px 16px 80px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: var(--muted); font-size: 13px; margin-bottom: 16px; }
+  .panel { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin-bottom: 14px; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; }
+  label { display: flex; flex-direction: column; font-size: 12px; color: var(--muted); gap: 4px; }
+  select, input, button { font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
+  input[type=number] { width: 90px; }
+  button { cursor: pointer; background: var(--accent); color: #fff; border: none; padding: 7px 14px; }
+  button.ghost { background: transparent; color: var(--ink); border: 1px solid var(--line); }
+  .tabs { display: flex; gap: 6px; margin-bottom: 10px; }
+  .tabs button { background: transparent; color: var(--muted); border: 1px solid var(--line); }
+  .tabs button.on { color: var(--ink); border-color: var(--ink); }
+  #status { font-size: 13px; color: var(--muted); }
+  #status.err { color: var(--bad); }
+  video { width: 100%; max-height: 52vh; background: #000; border-radius: 10px; display: block; }
+  .stats { font-size: 12px; color: var(--muted); margin: 8px 2px 14px; }
+  .box { background: var(--card); border: 1px solid var(--line); border-left: 4px solid var(--spk, var(--line)); border-radius: 8px; padding: 10px 12px; cursor: pointer; }
+  .box.now { outline: 2px solid var(--accent); }
+  .head { display: flex; flex-wrap: wrap; gap: 8px; font-size: 12px; color: var(--muted); margin-bottom: 6px; align-items: center; }
+  .spk { color: var(--spk); font-weight: 600; }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 640px) { .cols { grid-template-columns: 1fr; } }
+  .src, .tr { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .tr { color: var(--ink); }
+  .none { color: var(--muted); font-style: italic; }
+  .orig { color: var(--muted); text-decoration: line-through; font-size: 13px; margin-top: 4px; }
+  .tag { font-size: 11px; padding: 1px 6px; border-radius: 999px; border: 1px solid currentColor; }
+  .tag.warn { color: var(--warn); } .tag.bad { color: var(--bad); } .tag.ok { color: var(--ok); }
+  .inner { margin-top: 8px; display: flex; flex-direction: column; gap: 3px; }
+  .inner div { font-size: 12px; color: var(--warn); }
+  .pause { display: flex; align-items: center; gap: 8px; padding: 6px 0 6px 14px; font-size: 12px; color: var(--pause); }
+  .pause .bar { height: 2px; background: var(--pause); border-radius: 2px; min-width: 6px; }
+  .pause.turn { color: var(--accent); }
+  .pause.turn .bar { background: var(--accent); }
+  .err { color: var(--bad); font-size: 13px; }
+  .hidden { display: none; }
+  .dubrow { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 2px 0; font-size: 13px; }
+  .tts { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; color: var(--muted); }
+  .tts audio { height: 28px; max-width: 260px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Pause split</h1>
+  <div class="sub">Each speaker turn is cut at silences of 0.5 s or more and each piece is transcribed. Gemma then joins the pieces on either side of a cut only where translating them separately would hurt the translation, and the boxes are translated and checked. Each translation is then read aloud (split at punctuation past 200 characters) and each box's clip is fitted with cadence: matched in loudness to the original speaker, sped up just enough to fit its box (never slowed down, at most 1.65x), its pauses matched to the speaker's by speech progress, and placed at the box's start. Refit redoes only that fit.</div>
+
+  <div class="panel">
+    <div class="tabs">
+      <button data-tab="open" class="on">Open a run</button>
+      <button data-tab="studio">From a studio run</button>
+      <button data-tab="upload">Upload a video</button>
+    </div>
+    <div class="row" data-pane="open">
+      <label>Run <select id="runSelect"></select></label>
+      <button id="openBtn">Open</button>
+    </div>
+    <div class="row hidden" data-pane="studio">
+      <label>Studio run (reuses its separation, diarization and faces) <select id="studioSelect"></select></label>
+    </div>
+    <div class="row hidden" data-pane="upload">
+      <label>Video <input type="file" id="file" accept="video/*"></label>
+      <label>From (s) <input type="number" id="rangeStart" min="0" step="0.1"></label>
+      <label>To (s) <input type="number" id="rangeEnd" min="0" step="0.1"></label>
+    </div>
+    <div class="row hidden" id="langRow" style="margin-top:10px">
+      <label>Spoken <select id="lang"></select></label>
+      <label>Translate to <select id="target"></select></label>
+      <button id="startBtn">Start</button>
+    </div>
+    <div id="status" style="margin-top:10px"></div>
+  </div>
+
+  <div id="view" class="hidden">
+    <video id="video" controls preload="metadata"></video>
+    <div class="dubrow">
+      <div class="tabs" id="audioTabs" style="margin:0">
+        <button data-src="video" class="on">Original</button>
+        <button data-src="dubbed" disabled>Dubbed</button>
+      </div>
+      <button id="dubBtn" class="ghost hidden">Dub</button>
+      <button id="refitBtn" class="ghost hidden">Refit</button>
+    </div>
+    <div class="stats" id="stats"></div>
+    <div id="list"></div>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const SPK = ['#2f5bd3', '#c2410c', '#15803d', '#9333ea', '#0e7490', '#be185d', '#a16207', '#4b5563'];
+const STEPS = {
+  queued: 'Queued', trimming: 'Trimming', extracting_audio: 'Extracting audio', separating: 'Separating vocals',
+  diarizing: 'Diarizing', faces: 'Checking speakers against faces', splitting: 'Cutting at pauses',
+  transcribing: 'Transcribing', asr_retry_wait: 'Waiting to retry failed ASR', retrying_asr: 'Retrying failed ASR', checking_cuts: 'Gemma: checking cuts', punctuating: 'Punctuating',
+  translating: 'Translating', reviewing: 'Gemini: checking translations', synthesizing: 'Reading aloud (TTS)',
+  stitching: 'Stitching the dub', done: 'Done', error: 'Failed',
+};
+let tab = 'open', current = null, poll = null, shown = '', source = 'video';
+
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+const fmt = t => { const m = Math.floor(t / 60), s = t - m * 60; return `${m}:${s.toFixed(1).padStart(4, '0')}`; };
+
+async function api(path, opts) {
+  const res = await fetch(path, opts);
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.detail || res.statusText);
+  return body;
+}
+
+document.querySelectorAll('.tabs button').forEach(b => b.addEventListener('click', () => {
+  tab = b.dataset.tab;
+  document.querySelectorAll('.tabs button').forEach(x => x.classList.toggle('on', x === b));
+  document.querySelectorAll('[data-pane]').forEach(p => p.classList.toggle('hidden', p.dataset.pane !== tab));
+  $('langRow').classList.toggle('hidden', tab === 'open');
+}));
+
+async function init() {
+  const langs = await api('/api/languages');
+  $('lang').innerHTML = Object.entries(langs.source).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('');
+  $('target').innerHTML = Object.entries(langs.target).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('');
+  $('lang').value = 'en';
+  $('target').value = 'hi';
+  const studio = await api('/api/studio-runs');
+  $('studioSelect').innerHTML = studio.map(r =>
+    `<option value="${r.run_id}" data-lang="${r.language}">${esc(r.name)} · ${r.language} · ${esc(r.created)}</option>`).join('');
+  $('studioSelect').addEventListener('change', () => {
+    const o = $('studioSelect').selectedOptions[0];
+    if (o) $('lang').value = o.dataset.lang;
+  });
+  $('studioSelect').dispatchEvent(new Event('change'));
+  await loadRuns();
+  const id = location.hash.slice(1);
+  if (id) open(id);
+}
+
+async function loadRuns() {
+  const list = await api('/api/runs');
+  $('runSelect').innerHTML = list.length
+    ? list.map(r => `<option value="${r.run_id}">${esc(r.name)} · ${r.language}→${r.target_language} · ${STEPS[r.status] || r.status} · ${esc(r.created)}</option>`).join('')
+    : '<option value="">No runs yet</option>';
+}
+
+$('openBtn').addEventListener('click', () => $('runSelect').value && open($('runSelect').value));
+
+$('startBtn').addEventListener('click', async () => {
+  const fd = new FormData();
+  fd.append('language', $('lang').value);
+  fd.append('target_language', $('target').value);
+  if (tab === 'studio') {
+    if (!$('studioSelect').value) return;
+    fd.append('studio_run', $('studioSelect').value);
+  } else {
+    if (!$('file').files[0]) return;
+    fd.append('file', $('file').files[0]);
+    if ($('rangeStart').value) fd.append('range_start', $('rangeStart').value);
+    if ($('rangeEnd').value) fd.append('range_end', $('rangeEnd').value);
+  }
+  $('startBtn').disabled = true;
+  setStatus('Uploading…');
+  try {
+    const run = await api('/api/runs', {method: 'POST', body: fd});
+    open(run.run_id);
+    loadRuns();
+  } catch (e) { setStatus(e.message, true); }
+  $('startBtn').disabled = false;
+});
+
+function setStatus(text, err) { $('status').textContent = text; $('status').classList.toggle('err', !!err); }
+
+function open(id) {
+  current = id; shown = '';
+  location.hash = id;
+  clearInterval(poll);
+  $('video').removeAttribute('src');
+  setSource('video');
+  refresh();
+  poll = setInterval(refresh, 1500);
+}
+
+async function refresh() {
+  const id = current;
+  let run;
+  try { run = await api(`/api/runs/${id}`); } catch (e) { setStatus(e.message, true); clearInterval(poll); return; }
+  if (id !== current) return;
+  const busy = !['done', 'error'].includes(run.status);
+  if (!busy) clearInterval(poll);
+  let s = `${run.name} · ${STEPS[run.status] || run.status}`;
+  if (run.status === 'transcribing') s += ` ${run.asr_done || 0}/${run.asr_total || 0}`;
+  if (run.status === 'synthesizing' && run.tts_total) s += ` ${run.tts_done || 0}/${run.tts_total}`;
+  if (run.status === 'asr_retry_wait' && run.asr_retry_at) s += ` (${run.asr_failed} failed; one more try at ${run.asr_retry_at.slice(11)})`;
+  setStatus(run.status === 'error' ? `${s}: ${run.error}` : s, run.status === 'error');
+  if (run.video && !$('video').getAttribute('src')) $('video').src = `/api/runs/${id}/${source}`;
+  const dubbedBtn = document.querySelector('#audioTabs [data-src=dubbed]');
+  dubbedBtn.disabled = !(run.dub && run.status === 'done');
+  if (dubbedBtn.disabled && source === 'dubbed') setSource('video');
+  $('dubBtn').classList.toggle('hidden', busy || !(run.boxes && run.boxes.length));
+  $('dubBtn').textContent = run.dub ? 'Dub again' : 'Dub';
+  $('refitBtn').classList.toggle('hidden', busy || !(run.boxes || []).some(b => b.tts_file));
+  $('view').classList.toggle('hidden', !run.video);
+  const key = JSON.stringify([run.status, run.pieces, run.boxes]);
+  if (key !== shown) { shown = key; render(run); }
+}
+
+function render(run) {
+  const boxes = run.boxes && run.boxes.length ? run.boxes : null;
+  const items = boxes || run.pieces || [];
+  const pieces = run.pieces || [];
+  const merged = boxes ? boxes.reduce((n, b) => n + b.inner_pauses.length, 0) : 0;
+  const parts = pieces.length ? [`${pieces.length} pieces after cutting at ≥ ${run.split_pause_s} s silences`] : [];
+  if (boxes) parts.push(`${merged} cuts joined by Gemma → ${boxes.length} boxes`);
+  if (run.cut_check && run.cut_check.failed) parts.push(`<span class="err">${run.cut_check.failed} cut-check requests failed</span>`);
+  if (run.cut_check && run.cut_check.unjudged) parts.push(`<span class="err">${run.cut_check.unjudged} cuts not judged</span>`);
+  if (run.num_speakers) parts.push(`${run.num_speakers} speakers${run.asd ? ' (fixed with faces)' : ''}`);
+  if (run.translation_failed) parts.push(`<span class="err">${run.translation_failed} translations failed</span>`);
+  if (run.tts_failed) parts.push(`<span class="err">${run.tts_failed} TTS failed</span>`);
+  if (run.dub) parts.push(`dub: ${run.dub.speech_s} s of speech in ${run.dub.slot_s} s of boxes, ${run.dub.sped_up ?? 0} clips sped up (up to ${run.dub.max_speed ?? 1}x), ${run.dub.matched_pauses ?? 0} pauses matched, ${run.dub.overruns} run over the next box (${run.dub.overrun_s} s)`);
+  if (run.voices) parts.push('voices ' + Object.entries(run.voices).map(([k, v]) => `${k}: ${esc(v)}`).join(', '));
+  if (run.review) parts.push(run.review.error ? `<span class="err">check failed: ${esc(run.review.error)}</span>` : `check: ${run.review.changed} rewritten of ${run.review.flagged} flagged`);
+  const t = run.timings || {};
+  const tm = Object.entries(t).map(([k, v]) => `${k} ${v}s`).join(', ');
+  $('stats').innerHTML = parts.join(' · ') + (tm ? `<br>${tm}` : '');
+
+  const html = [];
+  items.forEach((b, i) => {
+    const color = SPK[(b.speaker - 1) % SPK.length];
+    const gender = (run.genders || {})[b.speaker];
+    const g = gender && gender.gender && gender.gender !== 'unknown' ? ` · ${gender.gender}` : '';
+    const head = [
+      `<span class="spk">Speaker ${b.speaker}${g}</span>`,
+      `<span>${fmt(b.start)} – ${fmt(b.end)} (${(b.end - b.start).toFixed(1)} s)</span>`,
+    ];
+    if (b.parts && b.parts.length > 1) head.push(`<span class="tag warn">${b.parts.length} pieces merged</span>`);
+    const rv = b.review;
+    if (rv && rv.issues && rv.issues.length) head.push(`<span class="tag ${rv.changed ? 'warn' : 'ok'}" title="${esc(rv.reason || '')}">${esc(rv.issues.join(', '))}${rv.changed ? ' · rewritten' : ''}</span>`);
+    if (b.review_error) head.push(`<span class="tag bad" title="${esc(b.review_error)}">check failed</span>`);
+
+    const src = b.text != null ? esc(b.text) : b.error ? `<span class="err">ASR failed${b.asr_attempts > 1 ? ` (${b.asr_attempts} tries)` : ''}: ${esc(b.error)}</span>` : '<span class="none">transcribing…</span>';
+    let tr;
+    if (!boxes) tr = '<span class="none">after merging</span>';
+    else if (b.translation_error) tr = `<span class="err">${esc(b.translation_error)}</span>`;
+    else if (b.text == null) tr = '<span class="none">no transcript to translate</span>';
+    else if (b.translation == null) tr = '<span class="none">translating…</span>';
+    else tr = esc(b.translation) + (b.translation_original && b.translation_original !== b.translation ? `<div class="orig">${esc(b.translation_original)}</div>` : '');
+
+    const inner = (b.inner_pauses || []).map(p =>
+      `<div>⋯ merged cut at ${fmt(p.at)}: ${p.forced ? 'forced (length)' : `${p.duration.toFixed(2)} s pause`}${p.reason ? ` · ${esc(p.reason)}` : ''}</div>`).join('');
+
+    let tts = '';
+    if (b.tts_error) tts = `<span class="err">TTS failed: ${esc(b.tts_error)}</span>`;
+    else if (b.tts_file) {
+      const d = b.dub;
+      tts = `<audio controls preload="none" src="/api/runs/${run.run_id}/tts/${b.id}?v=${encodeURIComponent(b.tts_voice + (b.tts_duration || ''))}"></audio>`
+        + `<span>${esc(b.tts_voice)} · ${b.tts_duration ?? '?'} s for a ${(b.end - b.start).toFixed(1)} s box`
+        + (b.tts_pieces > 1 ? ` · ${b.tts_pieces} TTS requests` : '') + '</span>'
+        + (d && d.speed > 1 ? `<span class="tag ${d.speed > 1.5 ? 'bad' : 'warn'}">${d.speed.toFixed(2)}x to fit</span>` : '')
+        + (d && d.matched_pauses ? `<span class="tag ok">${d.matched_pauses} pause${d.matched_pauses > 1 ? 's' : ''} matched</span>` : '')
+        + (d && d.overrun > 0 ? `<span class="tag warn">runs ${d.overrun.toFixed(2)} s into the next box</span>` : '');
+    }
+
+    html.push(`<div class="box" data-i="${i}" data-start="${b.start}" data-end="${b.end}" style="--spk:${color}">
+      <div class="head">${head.join('')}</div>
+      <div class="cols"><div class="src">${src}</div><div class="tr">${tr}</div></div>
+      ${inner ? `<div class="inner">${inner}</div>` : ''}
+      ${tts ? `<div class="tts">${tts}</div>` : ''}
+    </div>`);
+
+    if (i + 1 < items.length) {
+      const next = items[i + 1];
+      const gap = next.start - b.end;
+      const turn = next.speaker !== b.speaker;
+      const forced = !boxes && b.forced_after;
+      let label = forced ? 'cut for length (no pause)' : `${gap.toFixed(2)} s pause${turn ? ' · speaker change' : ''}`;
+      if (b.cut_reason) label += ` · kept: ${esc(b.cut_reason)}`;
+      html.push(`<div class="pause${turn ? ' turn' : ''}"><div class="bar" style="width:${Math.min(Math.max(gap, 0) * 60, 320)}px"></div><span>${label}</span></div>`);
+    }
+  });
+  $('list').innerHTML = html.join('');
+}
+
+function setSource(src) {
+  document.querySelectorAll('#audioTabs button').forEach(x => x.classList.toggle('on', x.dataset.src === src));
+  if (src === source) return;
+  source = src;
+  const v = $('video'), t = v.currentTime, playing = !v.paused;
+  v.src = `/api/runs/${current}/${src}` + (src === 'dubbed' ? `?t=${Date.now()}` : '');
+  v.addEventListener('loadedmetadata', () => { v.currentTime = t; if (playing) v.play(); }, {once: true});
+}
+
+document.querySelectorAll('#audioTabs button').forEach(b => b.addEventListener('click', () => !b.disabled && setSource(b.dataset.src)));
+
+async function redo(btn, action) {
+  btn.disabled = true;
+  try {
+    await api(`/api/runs/${current}/${action}`, {method: 'POST'});
+    setSource('video');
+    clearInterval(poll);
+    poll = setInterval(refresh, 1500);
+    refresh();
+  } catch (e) { setStatus(e.message, true); }
+  btn.disabled = false;
+}
+$('dubBtn').addEventListener('click', () => redo($('dubBtn'), 'dub'));
+$('refitBtn').addEventListener('click', () => redo($('refitBtn'), 'refit'));
+
+$('list').addEventListener('click', e => {
+  if (e.target.closest('audio')) return;
+  const box = e.target.closest('.box');
+  if (!box) return;
+  $('video').currentTime = parseFloat(box.dataset.start);
+  $('video').play();
+});
+
+$('video').addEventListener('timeupdate', () => {
+  const t = $('video').currentTime;
+  document.querySelectorAll('.box').forEach(b => {
+    const on = t >= parseFloat(b.dataset.start) && t < parseFloat(b.dataset.end);
+    b.classList.toggle('now', on);
+  });
+});
+
+init().catch(e => setStatus(e.message, true));
+</script>
+</body>
+</html>

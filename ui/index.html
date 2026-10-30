@@ -1170,7 +1170,6 @@ const langSelect = $('langSelect');
 let targetLangs = [];  // [{code, name}] the translation API accepts
 let voiceTable = {};   // {lang: {female: [...], male: [...]}} from /tts-options
 let ttsStyles = [];    // speaking styles from /tts-options
-let dubStrategies = [];  // [{key, description}] from /v2/dub-strategies
 const rangeStart = $('rangeStart');
 const rangeEnd = $('rangeEnd');
 let pickedFile = null;
@@ -1199,14 +1198,6 @@ fetch('/tts-options')
     if (current && current.stage) renderAction(current);
   })
   .catch(err => toast('Could not load voices: ' + err.message));
-
-fetch('/v2/dub-strategies')
-  .then(readJson)
-  .then(list => {
-    dubStrategies = list;
-    if (current && current.stage) renderAction(current);
-  })
-  .catch(err => toast('Could not load fitting strategies: ' + err.message));
 
 function showUploadView() {
   pollToken++;
@@ -1829,7 +1820,8 @@ function renderAction(rec) {
       <p class="hint">${hint}</p>`;
   if (rec.status === 'transcribing') {
     const next = rec.target_language ? ` Translation to ${rec.target_language_name} follows.` : '';
-    box.innerHTML = bar('Transcribing', done, n, `Each segment's text appears as soon as it comes back.${next}`);
+    const note = rec.asr_note ? `<p class="hint"><span class="spin"></span> ${esc(rec.asr_note)}</p>` : '';
+    box.innerHTML = bar('Transcribing', done, n, `Each segment's text appears as soon as it comes back.${next}`) + note;
     return;
   }
   if (rec.status === 'translating') {
@@ -1852,7 +1844,7 @@ function renderAction(rec) {
   if (rec.status === 'dubbing') {
     box.innerHTML = asrDoneRow(rec, n) + translatedRow(rec) +
       '<div class="row"><strong><span class="spin"></span> Fitting and mixing the dub</strong></div>' +
-      '<p class="hint">Speeding up clips that are longer than their slot and mixing with the background. No API requests.</p>';
+      '<p class="hint">Fitting each clip to its slot (loudness, speed, pauses) and mixing with the background. No API requests.</p>';
     return;
   }
   if (rec.status && rec.status.startsWith('lipsync')) {
@@ -1895,14 +1887,14 @@ function renderAction(rec) {
       if (lipFailed) addError(box, rec.error);
     }
     box.insertAdjacentHTML('beforeend', `
-      <div class="row">
-        <label class="pick">Fitting <select id="strategySelect"></select></label>
-        ${dubbed ? '<button type="button" class="btn" id="refitBtn">Refit</button>' : ''}
-      </div>
+      ${dubbed ? `<div class="row">
+        <p class="hint">Fit and mix the dub again from the speech already made (no API requests).</p>
+        <button type="button" class="btn" id="refitBtn">Refit</button>
+      </div>` : ''}
       <div class="voices" id="voicePicker"></div>
       <div class="row"><label class="pick">Speaking style <select id="styleSelect"></select></label></div>
       <div class="row">
-        <p class="hint">${rec.stage === 'dubbed' ? 'Pick other voices or another style to dub again.' : 'Pick a voice per speaker, then dub. Clips longer than their slot are sped up; nothing else is changed.'}</p>
+        <p class="hint">${rec.stage === 'dubbed' ? 'Pick other voices or another style to dub again.' : 'Pick a voice per speaker, then dub. Each clip is matched in loudness to the speaker, sped up just enough to fit its slot (at most 1.65×) and its pauses lined up with the speaker\'s.'}</p>
         <button type="button" class="btn primary" id="dubBtn"></button>
       </div>`);
     renderVoicePicker($('voicePicker'), rec);
@@ -1910,15 +1902,7 @@ function renderAction(rec) {
     styleSel.add(new Option('Neutral', ''));
     for (const st of ttsStyles) styleSel.add(new Option(st, st));
     styleSel.value = rec.tts_style || '';
-    const strat = $('strategySelect');
-    for (const { key } of dubStrategies) strat.add(new Option(key, key));
-    strat.value = (rec.dub && rec.dub.strategy) || 'cadence-fine';
-    const hint = () => {
-      if (dubbed) $('refitBtn').disabled = strat.value === rec.dub.strategy;
-    };
-    hint();
-    strat.addEventListener('change', hint);
-    if (dubbed) $('refitBtn').addEventListener('click', () => startRefit($('refitBtn'), strat.value));
+    if (dubbed) $('refitBtn').addEventListener('click', () => startRefit($('refitBtn')));
     const btn = $('dubBtn');
     btn.textContent = rec.status === 'error' && !lipFailed && !segFailed ? 'Retry dub' : rec.stage === 'dubbed' ? 'Dub again' : `Dub · ${rec.target_language_name}`;
     btn.addEventListener('click', () => startDub(btn));
@@ -2001,8 +1985,8 @@ function dubbedRow(rec) {
   const fails = (d.failed || 0) + (rec.tts_failed || 0);
   const failed = fails ? ` · <span style="color:var(--danger)">${fails} failed</span>` : '';
   return `
-    <div class="row"><span class="pill ok">✓ Dubbed · ${d.strategy || 'vanilla'}${rec.tts_style ? ` · ${rec.tts_style}` : ''}</span>${stalePill(rec, 'dub')}
-      <span class="count"><span class="dbg">${d.sped_up ?? 0} of ${d.fitted ?? 0} sped up · ${x(d.min_speed)}–${x(d.max_speed)}, median ${x(d.median_speed)}${d.merged ? ` · ${d.merged} merged block(s)` : ''}${d.speed_floor != null ? ` · floor ${x(d.speed_floor)}` : ''}${d.refit_vanilla ? ` · ${d.refit_vanilla} fitted alone after edits` : ''}</span>${failed}</span></div>
+    <div class="row"><span class="pill ok">✓ Dubbed${rec.tts_style ? ` · ${rec.tts_style}` : ''}</span>${stalePill(rec, 'dub')}
+      <span class="count"><span class="dbg">${d.sped_up ?? 0} of ${d.fitted ?? 0} sped up · ${x(d.min_speed)}–${x(d.max_speed)}, median ${x(d.median_speed)}${d.speed_floor != null ? ` · floor ${x(d.speed_floor)}` : ''}${d.matched_pauses ? ` · ${d.matched_pauses} pause(s) lined up` : ''}</span>${failed}</span></div>
     <div class="links">
       <a href="${rec.dubbed_video_url}" download>dubbed.mp4 (dub + original track)</a>
       <a href="${rec.dubbed_audio_url}" download>dubbed_audio.wav</a>
@@ -2113,7 +2097,6 @@ async function startDub(btn) {
   if (!current) return;
   const voices = {};
   for (const sel of document.querySelectorAll('#voicePicker select')) voices[sel.dataset.speaker] = sel.value;
-  const strategy = $('strategySelect') ? $('strategySelect').value : undefined;
   const style = $('styleSelect') ? $('styleSelect').value || null : null;
   const text = btn.textContent;
   btn.disabled = true;
@@ -2122,7 +2105,7 @@ async function startDub(btn) {
     const res = await fetch(`/v2/runs/${current.run_id}/dub`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ voices, strategy, style }),
+      body: JSON.stringify({ voices, style }),
     });
     const rec = await readJson(res);
     if (!res.ok) throw new Error(rec.detail || res.statusText);
@@ -2136,16 +2119,12 @@ async function startDub(btn) {
 }
 
 // Refit: only the fit and mix again, from the stored TTS clips (no API requests)
-async function startRefit(btn, strategy) {
+async function startRefit(btn) {
   if (!current) return;
   btn.disabled = true;
   btn.innerHTML = '<span class="spin"></span> Starting…';
   try {
-    const res = await fetch(`/v2/runs/${current.run_id}/refit`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ strategy }),
-    });
+    const res = await fetch(`/v2/runs/${current.run_id}/refit`, { method: 'POST' });
     const rec = await readJson(res);
     if (!res.ok) throw new Error(rec.detail || res.statusText);
     showRecord(rec);
@@ -2595,7 +2574,7 @@ function dubState(s, rec) {
   return 'none';
 }
 
-// The segments of the merged chunk `s` belongs to (the chunk is translated, spoken and dubbed as one clip)
+// The rows of the chunk `s` belongs to (each row is a whole chunk now, so just itself)
 function chunkSegs(s, rec) {
   return rec.segments.filter(x => x.parent_id === s.parent_id);
 }
@@ -2687,7 +2666,11 @@ function renderSegments(rec) {
         '<div class="seg-edit" hidden></div>';
       li.querySelector('.spk').textContent = `Speaker ${s.speaker}`;
       li.querySelector('.time').textContent = `${fmt(s.start)} – ${fmt(s.end)}`;
-      li.querySelector('.dur').textContent = `${(s.end - s.start).toFixed(1)} s`;
+      li.querySelector('.dur').textContent = `${(s.end - s.start).toFixed(1)} s` + (s.parts > 1 ? ` · ${s.parts} pieces merged` : '');
+      if (s.inner_pauses && s.inner_pauses.length) {  // the cuts Gemma joined: where, the pause, and why
+        li.querySelector('.dur').title = s.inner_pauses.map(p =>
+          `merged cut at ${fmt(p.at)}: ${p.duration.toFixed(2)} s pause${p.reason ? ` · ${p.reason}` : ''}`).join('\n');
+      }
       li.addEventListener('click', () => {
         runVideo.currentTime = s.start + 0.01;
         runVideo.play().catch(() => {});

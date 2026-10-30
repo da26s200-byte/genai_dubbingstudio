@@ -194,13 +194,17 @@ def transcribe_chunks(jdir: Path, chunks: list[dict], language: str, progress=No
     return sum(1 for c in chunks if c.get("error"))
 
 
-def merge_chunks(chunks: list[dict], max_gap: float = MERGE_MAX_GAP) -> list[dict]:
+def merge_chunks(chunks: list[dict], max_gap: float = MERGE_MAX_GAP, joins: set[int] | None = None) -> list[dict]:
     """Rejoin consecutive same-speaker chunks less than `max_gap` seconds apart (the mini-pause cuts made to keep
-    each ASR request short). Returns new chunks with ids 0..M-1; each keeps its parts, as they are, in
-    "sub_chunks". Punctuate the parts first: the merged text is made of their texts."""
+    each ASR request short), or, given `joins` (ids of the chunks whose cut to the next is joined; cuts.check_cuts),
+    exactly across those cuts. Returns new chunks with ids 0..M-1; each keeps its parts, as they are, in
+    "sub_chunks". The merged text is made of the parts' texts; it counts as punctuated only if all of them are."""
     groups: list[list[dict]] = []
     for c in chunks:
-        if groups and groups[-1][-1]["speaker"] == c["speaker"] and c["start"] - groups[-1][-1]["end"] < max_gap:
+        prev = groups[-1][-1] if groups else None
+        if prev and prev["speaker"] == c["speaker"] and (
+            prev["id"] in joins if joins is not None else c["start"] - prev["end"] < max_gap
+        ):
             groups[-1].append(c)
         else:
             groups.append([c])
@@ -218,7 +222,7 @@ def merge_chunks(chunks: list[dict], max_gap: float = MERGE_MAX_GAP) -> list[dic
             "cut_end": g[-1]["cut_end"],
             "text": " ".join(texts) if texts else (None if errors else ""),
             "text_raw": " ".join(x.get("text_raw", x["text"]).strip() for x in g if x.get("text")),
-            "punctuated": any(x.get("punctuated") for x in g),
+            "punctuated": all(x.get("punctuated") for x in g if x.get("text")),
             "sub_chunks": [dict(x) for x in g],  # the short segments as they are: the UI shows them
         }
         if not texts and errors:
