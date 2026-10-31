@@ -1,14 +1,13 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-scheme="citrus">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Dubbing Studio</title>
 <script>
   try {
-    const theme = localStorage.getItem('theme'), scheme = localStorage.getItem('scheme');
+    const theme = localStorage.getItem('theme');
     if (theme) document.documentElement.dataset.theme = theme;
-    if (scheme && scheme !== 'violet') document.documentElement.dataset.scheme = scheme;
   } catch (e) {}
 </script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -453,13 +452,13 @@
     border-radius: var(--shape-m); transform: rotate(-6deg);
   }
   .yt-row { display: flex; gap: 10px; flex-wrap: wrap; }
-  .yt-row input[type=url], .yt-row select, .field select, .field input[type=number], .action select {
+  .yt-row input[type=url], .yt-row select, .field select, .field input[type=number], .field input[type=text], .action select {
     height: 52px; padding: 0 16px; border: none; border-radius: var(--shape-m) var(--shape-m) var(--shape-xs) var(--shape-xs);
     background: var(--md-surface-container-highest); color: var(--md-on-surface);
     box-shadow: inset 0 -1px 0 var(--md-on-surface-variant); outline: none;
     transition: box-shadow 0.2s, border-radius 0.4s var(--spring);
   }
-  .yt-row input[type=url]:focus, .yt-row select:focus, .field select:focus, .field input[type=number]:focus, .action select:focus {
+  .yt-row input[type=url]:focus, .yt-row select:focus, .field select:focus, .field input[type=number]:focus, .field input[type=text]:focus, .action select:focus {
     box-shadow: inset 0 -3px 0 var(--md-primary); border-radius: var(--shape-s) var(--shape-s) var(--shape-xs) var(--shape-xs);
   }
   .yt-row input[type=url] { flex: 1 1 100%; min-width: 0; }
@@ -511,7 +510,7 @@
   .file-name { color: var(--md-on-surface-variant); font-size: 0.86rem; word-break: break-all; margin-top: 4px; }
   .field { display: grid; gap: 8px; }
   .field > span { font-size: 0.78rem; font-weight: 700; color: var(--md-primary); letter-spacing: 0.04em; text-transform: uppercase; }
-  .field select, .field input[type=number] { width: 100%; }
+  .field select, .field input[type=number], .field input[type=text] { width: 100%; }
   .range-inputs { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   .range-inputs label { display: grid; gap: 6px; font-size: 0.8rem; color: var(--md-on-surface-variant); font-weight: 500; }
   .range-inputs .btn { margin-top: 2px; }
@@ -549,7 +548,8 @@
   .lane { display: grid; grid-template-columns: 188px minmax(0, 1fr); align-items: center; gap: 10px; }
   .lane-label { font-size: 0.8rem; font-weight: 700; display: flex; align-items: center; gap: 7px; white-space: nowrap; }
   .lane-label select { font: inherit; font-size: 0.78rem; font-weight: 500; padding: 2px 4px; border-radius: 8px; }
-  .lane-label i { width: 12px; height: 12px; border-radius: 4px; background: var(--c); transform: rotate(45deg); }
+  .avatar { flex: none; width: 26px; height: 26px; border-radius: 50%; background: var(--c); object-fit: cover; }
+  span.avatar { display: inline-grid; place-items: center; color: #fff; font-size: 0.72rem; font-weight: 700; font-style: normal; }
   .lane-track { position: relative; height: 28px; background: var(--md-surface-container-highest); border-radius: var(--shape-full); cursor: pointer; overflow: hidden; }
   .lane-seg { position: absolute; top: 4px; bottom: 4px; border-radius: var(--shape-full); background: var(--c); opacity: 0.8; min-width: 3px; transition: opacity 0.2s, transform 0.3s var(--spring); }
   .lane-seg:hover, .lane-seg.active { opacity: 1; transform: scaleY(1.25); }
@@ -620,7 +620,11 @@
   .seg.active::before { top: 10px; bottom: 10px; }
   .seg-top { display: flex; align-items: center; gap: 10px; font-size: 0.8rem; color: var(--md-on-surface-variant); }
   .seg.active .seg-top { color: inherit; opacity: 0.85; }
-  .seg-top .spk { font-weight: 700; color: var(--md-on-surface); }
+  .seg-top .spk { font-weight: 700; color: var(--md-on-surface); display: inline-flex; align-items: center; gap: 7px; }
+  .seg-top .avatar { width: 22px; height: 22px; }
+  .spk-pick { font: inherit; font-weight: 700; color: inherit; background: transparent; border: none; border-radius: 8px; padding: 2px 2px; cursor: pointer; }
+  .spk-pick:hover:not(:disabled) { background: var(--md-surface-container-highest); }
+  .spk-pick:disabled { cursor: default; appearance: none; }
   .seg.active .seg-top .spk { color: inherit; }
   .seg-top .time { font-variant-numeric: tabular-nums; }
   .seg-top .dur { margin-left: auto; font-variant-numeric: tabular-nums; opacity: 0.7; }
@@ -650,7 +654,6 @@
   .audio-switch .btn.on { background: var(--md-primary); color: var(--md-on-primary); }
   .voices { display: grid; gap: 8px; }
   .voice-row { display: flex; align-items: center; gap: 10px; font-size: 0.86rem; font-weight: 600; }
-  .voice-row i { width: 12px; height: 12px; border-radius: 4px; background: var(--c); transform: rotate(45deg); }
   .voice-row select { margin-left: auto; }
   .links { display: flex; gap: 14px; flex-wrap: wrap; font-size: 0.84rem; }
   .links a { color: var(--md-primary); font-weight: 600; text-underline-offset: 3px; }
@@ -755,18 +758,6 @@
     <button id="menuBtn" class="icon-btn" type="button" aria-label="Past runs"><span class="msi">menu</span></button>
     <div class="brand"><span class="logo"><span class="msi fill">graphic_eq</span></span>Dubbing Studio</div>
     <nav class="steps" id="steps" aria-label="Progress"></nav>
-    <div class="scheme-wrap">
-      <button id="schemeBtn" class="theme-btn" type="button" aria-label="Colour scheme" aria-haspopup="menu" aria-expanded="false"><span class="msi">palette</span></button>
-      <div class="menu" id="schemeMenu" role="menu" hidden>
-        <div class="menu-title">Colour scheme</div>
-      <button type="button" role="menuitemradio" aria-checked="false" data-scheme="violet" style="--sa: #6442d6; --sb: #9c4167; --sc: #e9ddff"><i class="sw"></i>Violet<span class="msi chk">check</span></button>
-      <button type="button" role="menuitemradio" aria-checked="false" data-scheme="lagoon" style="--sa: #006a6a; --sb: #a83f2a; --sc: #9cf1f0"><i class="sw"></i>Lagoon<span class="msi chk">check</span></button>
-      <button type="button" role="menuitemradio" aria-checked="false" data-scheme="forest" style="--sa: #3b6939; --sb: #39656b; --sc: #bcf0b4"><i class="sw"></i>Forest<span class="msi chk">check</span></button>
-      <button type="button" role="menuitemradio" aria-checked="false" data-scheme="citrus" style="--sa: #5b6300; --sb: #9a4521; --sc: #e0ed7a"><i class="sw"></i>Citrus<span class="msi chk">check</span></button>
-      <button type="button" role="menuitemradio" aria-checked="false" data-scheme="sunset" style="--sa: #a0410d; --sb: #6b5f10; --sc: #ffdbcc"><i class="sw"></i>Sunset<span class="msi chk">check</span></button>
-      <button type="button" role="menuitemradio" aria-checked="false" data-scheme="rose" style="--sa: #984061; --sb: #7c5635; --sc: #ffd9e2"><i class="sw"></i>Rose<span class="msi chk">check</span></button>
-      </div>
-    </div>
     <button id="debugBtn" class="theme-btn" type="button" aria-label="Toggle debug details" title="Debug details"><span class="msi">bug_report</span></button>
     <button id="themeBtn" class="theme-btn" type="button" aria-label="Toggle light/dark mode"><span class="msi">dark_mode</span></button>
     <button id="newBtn" class="btn primary" type="button"><span class="msi">add</span><span class="lbl">New video</span></button>
@@ -845,12 +836,12 @@
             <div class="field">
               <span>Portion to process</span>
               <div class="range-inputs">
-                <label>From (s)
-                  <input type="number" id="rangeStart" min="0" step="0.1" value="0">
+                <label>From (m:ss)
+                  <input type="text" id="rangeStart" inputmode="decimal" value="0:00.0">
                   <button type="button" class="btn small" id="setStart">Set to playhead</button>
                 </label>
-                <label>To (s)
-                  <input type="number" id="rangeEnd" min="0" step="0.1">
+                <label>To (m:ss)
+                  <input type="text" id="rangeEnd" inputmode="decimal">
                   <button type="button" class="btn small" id="setEnd">Set to playhead</button>
                 </label>
               </div>
@@ -966,32 +957,6 @@ const $ = id => document.getElementById(id);
   paint();
 })();
 
-// Colour scheme: picked from the palette menu in the top bar, remembered per browser
-(() => {
-  const root = document.documentElement;
-  const btn = $('schemeBtn');
-  const menu = $('schemeMenu');
-  const show = open => { menu.hidden = !open; btn.setAttribute('aria-expanded', String(open)); };
-  const apply = name => {
-    if (!menu.querySelector(`[data-scheme="${name}"]`)) name = 'violet';
-    if (name === 'violet') delete root.dataset.scheme;
-    else root.dataset.scheme = name;
-    for (const b of menu.querySelectorAll('[data-scheme]')) b.setAttribute('aria-checked', String(b.dataset.scheme === name));
-  };
-  let saved = null;
-  try { saved = localStorage.getItem('scheme'); } catch (e) {}
-  apply(saved);
-  btn.addEventListener('click', e => { e.stopPropagation(); show(menu.hidden); });
-  menu.addEventListener('click', e => {
-    const b = e.target.closest('[data-scheme]');
-    if (!b) return;
-    apply(b.dataset.scheme);
-    try { localStorage.setItem('scheme', b.dataset.scheme); } catch (err) {}
-  });
-  document.addEventListener('click', e => { if (!menu.hidden && !menu.contains(e.target)) show(false); });
-  document.addEventListener('keydown', e => { if (e.key === 'Escape' && !menu.hidden) show(false); });
-})();
-
 // Statuses while the server runs a step in the background (polled until another comes)
 const RUNNING = ['uploaded', 'trimming', 'extracting_audio', 'separating', 'diarizing', 'chunking', 'transcribing', 'translating', 'reviewing', 'synthesizing', 'dubbing', 'lipsync_queued', 'lipsync_analysing', 'lipsyncing', 'refreshing'];
 // Steps before the segments exist, in order
@@ -1005,6 +970,24 @@ const PREP = [
 ];
 const COLORS = ['#4f7cff', '#f2734b', '#22b07d', '#b45cf0', '#e8a72c', '#1fb5c9', '#e2557f', '#8a9a2e'];
 const color = s => COLORS[(s - 1) % COLORS.length];
+
+// A speaker's face in a circle ringed in their colour (sp.face_url, made at diarization); a circle with their
+// number when they have none (never clearly seen talking) or it fails to load
+function speakerAvatar(sp) {
+  const badge = () => {
+    const b = document.createElement('span');
+    b.className = 'avatar';
+    b.textContent = sp.speaker;
+    return b;
+  };
+  if (!sp.face_url) return badge();
+  const img = new Image();
+  img.className = 'avatar';
+  img.src = sp.face_url;
+  img.alt = '';
+  img.addEventListener('error', () => img.replaceWith(badge()), { once: true });
+  return img;
+}
 
 let current = null;     // the run record on screen
 let localVideo = null;  // {runId, url}: an untrimmed upload from this tab plays from the local file
@@ -1063,7 +1046,7 @@ function stepStates(rec) {
   if (rec.status === 'reviewing') at = 3;  // the check belongs to the Translate step
   if (rec.status === 'refreshing' && rec.stage !== 'dubbed') at = 3;  // an edited segment translated again
   return [0, 1, 2, 3, 4].map(i =>
-    i < at ? 'done' : i > at ? 'todo' : rec.legacy && run === 'waiting' ? 'todo' : run);
+    i < at ? 'done' : i > at ? 'todo' : run);
 }
 
 function renderSteps(rec) {
@@ -1168,8 +1151,7 @@ const fileInput = $('fileInput');
 const previewVideo = $('previewVideo');
 const langSelect = $('langSelect');
 let targetLangs = [];  // [{code, name}] the translation API accepts
-let voiceTable = {};   // {lang: {female: [...], male: [...]}} from /tts-options
-let ttsStyles = [];    // speaking styles from /tts-options
+let preferredVoices = {};  // {target lang: {female: [...], male: [...]}}, best first, from /tts-options
 const rangeStart = $('rangeStart');
 const rangeEnd = $('rangeEnd');
 let pickedFile = null;
@@ -1193,8 +1175,7 @@ fetch('/languages')
 fetch('/tts-options')
   .then(readJson)
   .then(opts => {
-    voiceTable = opts.voices || {};
-    ttsStyles = opts.styles || [];
+    preferredVoices = opts.preferred || {};
     if (current && current.stage) renderAction(current);
   })
   .catch(err => toast('Could not load voices: ' + err.message));
@@ -1218,7 +1199,7 @@ function pickFile(file) {
   previewUrl = URL.createObjectURL(file);
   previewVideo.src = previewUrl;
   $('fileName').textContent = file.name;
-  rangeStart.value = 0;
+  rangeStart.value = clockInput(0);
   rangeEnd.value = '';
   $('drop').hidden = true;
   $('ytBox').hidden = true;
@@ -1439,11 +1420,15 @@ $('otherFile').addEventListener('click', () => {
   fileInput.click();
 });
 
+// a time for the portion inputs, to the tenth: 75.04 → "1:15.0"
+const clockInput = t => fmt(Math.round(t * 10) / 10);
+
 // {start, end} for a portion, null for the whole video, false when the inputs are invalid
 function selectedRange() {
   const dur = previewVideo.duration;
-  const a = Number(rangeStart.value) || 0;
-  const b = rangeEnd.value === '' ? dur : Number(rangeEnd.value);
+  const a = rangeStart.value.trim() === '' ? 0 : parseClock(rangeStart.value);
+  const b = rangeEnd.value.trim() === '' ? dur : parseClock(rangeEnd.value);
+  if (isNaN(a) || isNaN(b)) return false;
   if (!isFinite(dur)) return a > 0 ? { start: a } : null;
   if (a < 0 || !(b > a + 0.5)) return false;
   if (a <= 0.05 && b >= dur - 0.05) return null;
@@ -1455,7 +1440,7 @@ function refreshForm() {
   const r = selectedRange();
   const info = $('rangeInfo');
   info.classList.toggle('bad', r === false);
-  $('rangeText').textContent = r === false ? 'The end must be at least 0.5 s after the start.'
+  $('rangeText').textContent = r === false ? 'Times are m:ss; the end must be at least 0.5 s after the start.'
     : r === null ? `Whole video${isFinite(dur) ? ` (${fmt(dur)})` : ''}`
     : r.end === undefined ? `From ${fmt(r.start)} to the end`
     : `${fmt(r.start)} – ${fmt(r.end)} (${(r.end - r.start).toFixed(1)} s)`;
@@ -1470,8 +1455,7 @@ function refreshForm() {
 }
 
 previewVideo.addEventListener('loadedmetadata', () => {
-  if (rangeEnd.value === '') rangeEnd.value = previewVideo.duration.toFixed(1);
-  rangeStart.max = rangeEnd.max = previewVideo.duration.toFixed(1);
+  if (rangeEnd.value === '') rangeEnd.value = clockInput(previewVideo.duration);
   refreshForm();
 });
 previewVideo.addEventListener('timeupdate', () => {
@@ -1485,11 +1469,11 @@ $('rangeTrack').addEventListener('click', e => {
 rangeStart.addEventListener('input', refreshForm);
 rangeEnd.addEventListener('input', refreshForm);
 langSelect.addEventListener('change', refreshForm);
-$('setStart').addEventListener('click', () => { rangeStart.value = previewVideo.currentTime.toFixed(1); refreshForm(); });
-$('setEnd').addEventListener('click', () => { rangeEnd.value = previewVideo.currentTime.toFixed(1); refreshForm(); });
+$('setStart').addEventListener('click', () => { rangeStart.value = clockInput(previewVideo.currentTime); refreshForm(); });
+$('setEnd').addEventListener('click', () => { rangeEnd.value = clockInput(previewVideo.currentTime); refreshForm(); });
 $('rangeAll').addEventListener('click', () => {
-  rangeStart.value = 0;
-  rangeEnd.value = isFinite(previewVideo.duration) ? previewVideo.duration.toFixed(1) : '';
+  rangeStart.value = clockInput(0);
+  rangeEnd.value = isFinite(previewVideo.duration) ? clockInput(previewVideo.duration) : '';
   refreshForm();
 });
 
@@ -1735,11 +1719,9 @@ function render(rec) {
 
   $('runName').textContent = rec.name || rec.run_id;
   const meta = [rec.language_name, portionText(rec.range), fmtDate(rec.created)];
-  if (rec.legacy) meta.push('earlier job');
   $('runMeta').textContent = meta.filter(Boolean).join(' · ');
   setPill($('runStatus'), pillFor(rec));
-  // earlier jobs belong to the legacy pipeline; a running step must finish first
-  $('deleteRun').hidden = rec.legacy;
+  // a running step must finish first
   $('deleteRun').disabled = RUNNING.includes(rec.status);
   $('deleteRun').title = RUNNING.includes(rec.status) ? 'Wait for the current step to finish' : 'Delete this run';
   // the lip-synced video once there is one, else the dubbed video (dub as the default audio track); a running
@@ -1872,7 +1854,6 @@ function renderAction(rec) {
     const segFailed = rec.status === 'error' && rec.failed_at === 'refreshing';  // shown by itself, below
     box.innerHTML = asrDoneRow(rec, n) + translatedRow(rec);
     if (rec.stage === 'dubbed') box.insertAdjacentHTML('beforeend', dubbedRow(rec) + lipsyncRow(rec));
-    if (rec.legacy) return;  // earlier jobs are read-only here
     const checkFailed = rec.segments.filter(s => s.review_error).length;
     const unchecked = rec.segments.filter(s => s.translation && !s.review && !s.review_error && !userEdited(s)).length;
     if (rec.target_language !== rec.language) addCheck(box, rec, checkFailed, unchecked);
@@ -1894,16 +1875,11 @@ function renderAction(rec) {
         <button type="button" class="btn" id="refitBtn">Refit</button>
       </div>` : ''}
       <div class="voices" id="voicePicker"></div>
-      <div class="row"><label class="pick">Speaking style <select id="styleSelect"></select></label></div>
       <div class="row">
-        <p class="hint">${rec.stage === 'dubbed' ? 'Pick other voices or another style to dub again.' : 'Pick a voice per speaker, then dub. Each clip is matched in loudness to the speaker, sped up just enough to fit its slot (at most 1.65×) and its pauses lined up with the speaker\'s.'}</p>
+        <p class="hint">${rec.stage === 'dubbed' ? 'Pick other voices to dub again.' : 'Pick a voice per speaker, then dub. Each clip is matched in loudness to the speaker, sped up just enough to fit its slot (at most 1.65×) and its pauses lined up with the speaker\'s.'}</p>
         <button type="button" class="btn primary" id="dubBtn"></button>
       </div>`);
     renderVoicePicker($('voicePicker'), rec);
-    const styleSel = $('styleSelect');
-    styleSel.add(new Option('Neutral', ''));
-    for (const st of ttsStyles) styleSel.add(new Option(st, st));
-    styleSel.value = rec.tts_style || '';
     if (dubbed) $('refitBtn').addEventListener('click', () => startRefit($('refitBtn')));
     const btn = $('dubBtn');
     btn.textContent = rec.status === 'error' && !lipFailed && !segFailed ? 'Retry dub' : rec.stage === 'dubbed' ? 'Dub again' : `Dub · ${rec.target_language_name}`;
@@ -1922,7 +1898,6 @@ function renderAction(rec) {
   }
   if (rec.stage === 'transcribed') {
     box.innerHTML = asrDoneRow(rec, n);
-    if (rec.legacy) return;  // earlier jobs are read-only here
     const segFailed = rec.status === 'error' && rec.failed_at === 'refreshing';
     const retry = rec.status === 'error' && !segFailed;
     box.insertAdjacentHTML('beforeend', `
@@ -1989,7 +1964,7 @@ function dubbedRow(rec) {
   return `
     <div class="row"><span class="pill ok">✓ Dubbed${rec.tts_style ? ` · ${rec.tts_style}` : ''}</span>${stalePill(rec, 'dub')}
       <span class="count"><span class="dbg">${d.sped_up ?? 0} of ${d.fitted ?? 0} sped up · ${x(d.min_speed)}–${x(d.max_speed)}, median ${x(d.median_speed)}${d.speed_floor != null ? ` · floor ${x(d.speed_floor)}` : ''}${d.matched_pauses ? ` · ${d.matched_pauses} pause(s) lined up` : ''}</span>${failed}</span></div>
-    <div class="links">
+    <div class="links dbg">
       <a href="${rec.dubbed_video_url}" download>dubbed.mp4 (dub + original track)</a>
       <a href="${rec.dubbed_audio_url}" download>dubbed_audio.wav</a>
     </div>`;
@@ -2004,8 +1979,8 @@ function lipsyncRow(rec) {
   const v = fileVersion(rec, 'lipsync');
   return `
     <div class="row"><span class="pill ok">✓ Lip-synced</span>${stalePill(rec, 'lipsync')}
-      <span class="count">${(l.kept || []).length} of ${l.ranges} part(s) · ${l.kept_seconds}s of ${l.range_seconds}s synced${left ? ` · ${left} left as the original (failed the sync check)` : ''}${secs}</span></div>
-    <div class="links">
+      <span class="count dbg">${(l.kept || []).length} of ${l.ranges} part(s) · ${l.kept_seconds}s of ${l.range_seconds}s synced${left ? ` · ${left} left as the original (failed the sync check)` : ''}${secs}</span></div>
+    <div class="links dbg">
       <a href="${rec.lipsync_video_url}?v=${v}" target="_blank">lipsynced.mp4 (open)</a>
       <a href="${rec.lipsync_video_url}?v=${v}" download>download</a>
     </div>`;
@@ -2056,32 +2031,29 @@ async function startLipsync(btn) {
   }
 }
 
-// One voice picker per speaker: every voice, grouped by the language it was recorded in, the target's first
+// One voice picker per speaker: the target language's voices (tts.preferred), female then male (the speaker's
+// gender first), each best first
 function renderVoicePicker(el, rec) {
-  const names = Object.fromEntries(targetLangs.map(l => [l.code, l.name]));
-  const langs = Object.keys(voiceTable).sort((a, b) =>
-    (b === rec.target_language) - (a === rec.target_language) || (names[a] || a).localeCompare(names[b] || b));
+  const pref = preferredVoices[rec.target_language] || preferredVoices.hi || { female: [], male: [] };
   for (const sp of rec.speakers) {
     const row = document.createElement('label');
     row.className = 'voice-row';
     row.style.setProperty('--c', color(sp.speaker));
-    row.innerHTML = '<i></i>';
-    row.append(`Speaker ${sp.speaker}`);
+    row.append(speakerAvatar(sp), `Speaker ${sp.speaker}`);
     if (sp.gender === 'female' || sp.gender === 'male') {
       const pct = sp.gender_manual || sp.gender_confidence == null ? '' : ` (${Math.round(sp.gender_confidence * 100)}%)`;
       row.append(` · ${sp.gender}${pct}`);
     }
     const sel = document.createElement('select');
     sel.dataset.speaker = sp.speaker;
-    for (const lang of langs) {
+    const voice = (rec.voices || {})[String(sp.speaker)];
+    const kinds = sp.gender === 'male' ? ['male', 'female'] : ['female', 'male'];
+    for (const kind of kinds) {
       const group = document.createElement('optgroup');
-      group.label = names[lang] || lang;
-      for (const [kind, tag] of [['female', 'F'], ['male', 'M']]) {
-        for (const v of voiceTable[lang][kind]) group.appendChild(new Option(`${v} (${tag})`, v));
-      }
+      group.label = kind === 'female' ? 'Female' : 'Male';
+      for (const v of pref[kind]) group.appendChild(new Option(v, v));
       sel.appendChild(group);
     }
-    const voice = (rec.voices || {})[String(sp.speaker)];
     if (voice) sel.value = voice;
     else {  // gender couldn't be told: no voice is suggested, the user has to pick one
       const none = new Option('Choose a voice…', '');
@@ -2091,15 +2063,50 @@ function renderVoicePicker(el, rec) {
       row.append(' (gender unknown)');
     }
     row.appendChild(sel);
+    row.appendChild(sampleButton(sel, rec.target_language));
     el.appendChild(row);
   }
 }
+
+// A play button beside a voice picker: plays the picked voice reading the target language's sample sentence (made on the
+// server the first time, so the first play of a voice can take a few seconds); one sample plays at a time
+const samplePlayer = new Audio();
+let sampleBtn = null;
+function sampleButton(sel, lang) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'btn small';
+  btn.innerHTML = '<span class="msi">play_arrow</span>';
+  btn.title = 'Play a sample of this voice';
+  const idle = b => { b.innerHTML = '<span class="msi">play_arrow</span>'; };
+  btn.addEventListener('click', e => {
+    e.preventDefault();
+    const playing = sampleBtn === btn;
+    samplePlayer.pause();
+    if (sampleBtn) idle(sampleBtn);
+    sampleBtn = null;
+    if (playing || !sel.value) return;
+    sampleBtn = btn;
+    btn.innerHTML = '<span class="spin"></span>';
+    samplePlayer.src = `/tts-sample/${lang}/${encodeURIComponent(sel.value)}.wav`;
+    samplePlayer.play().then(() => { if (sampleBtn === btn) btn.innerHTML = '<span class="msi">stop</span>'; }).catch(() => {
+      if (sampleBtn !== btn) return;
+      idle(btn); sampleBtn = null;
+      toast('Could not play the sample');
+    });
+  });
+  sel.addEventListener('change', () => { if (sampleBtn === btn) btn.click(); });
+  return btn;
+}
+samplePlayer.addEventListener('ended', () => {
+  if (sampleBtn) { sampleBtn.innerHTML = '<span class="msi">play_arrow</span>'; sampleBtn = null; }
+});
 
 async function startDub(btn) {
   if (!current) return;
   const voices = {};
   for (const sel of document.querySelectorAll('#voicePicker select')) voices[sel.dataset.speaker] = sel.value;
-  const style = $('styleSelect') ? $('styleSelect').value || null : null;
+  const style = current.tts_style || null;  // no style picker: a run keeps the style it was dubbed with
   const text = btn.textContent;
   btn.disabled = true;
   btn.innerHTML = '<span class="spin"></span> Starting…';
@@ -2192,10 +2199,11 @@ function addCheck(box, rec, failed, unchecked) {
   const state = !checked && !failed
     ? 'Not checked yet'
     : `${checked} of ${total} checked${failed ? ` · <span style="color:var(--danger)">${failed} failed</span>` : ''}`;
+  const done = redo ? ' dbg' : '';  // a check with nothing left to do is shown in debug mode only
   box.insertAdjacentHTML('beforeend', `
-    <div class="row"><strong>Translation check</strong><span class="count">${state}</span></div>
+    <div class="row${done}"><strong>Translation check</strong><span class="count">${state}</span></div>
     <p class="hint">${model} reads each translation next to its source and fixes length, punctuation, broken sentences and mistranslations.${rec.review && rec.review.error ? ' ' + esc(rec.review.error) : ''}</p>
-    <div class="row">
+    <div class="row${done}">
       <button type="button" class="btn" id="promptBtn">Edit prompt${rec.review_prompt_custom ? ' · custom' : ''}</button>
       <button type="button" class="btn" id="reviewBtn">${redo ? 'Re-run check' : failed ? 'Retry check' : 'Check translation'}</button>
     </div>`);
@@ -2380,7 +2388,7 @@ function editButton(row, s, field) {
 
 // Swaps the text for a textarea; renderSegments leaves the field alone while row.dataset.editing is set
 function startEdit(row, field) {
-  if (!current || current.legacy || RUNNING.includes(current.status)) return;
+  if (!current || RUNNING.includes(current.status)) return;
   const s = current.segments.find(x => x.id === Number(row.dataset.id));
   if (!s) return;
   const el = row.querySelector(field === 'text' ? '.seg-text' : '.seg-tr');
@@ -2463,7 +2471,7 @@ function fillEdit(row, s, rec) {
   btn.className = 'btn small';
   const label = !dubbed ? 'Translate again' : s.retranslate ? 'Translate & dub again' : 'Dub again';
   btn.innerHTML = running ? '<span class="spin"></span> Updating…' : `<span class="msi">refresh</span>${label}`;
-  btn.disabled = rec.legacy || RUNNING.includes(rec.status);
+  btn.disabled = RUNNING.includes(rec.status);
   btn.title = btn.disabled && !running
     ? 'Wait for the current step to finish'
     : [s.retranslate && 'translation', dubbed && 'speech', dubbed && 'dub (fitted on its own)', dubbed && rec.lipsync && 'lip-sync']
@@ -2610,7 +2618,7 @@ function fillDub(row, s, rec, state) {
         dbg(`phrases ${s.dub.min_stretch_speed.toFixed(2)}–${s.dub.max_stretch_speed.toFixed(2)}×`);
       }
     }
-    const tts = (s.dub && s.dub.tts_duration) ?? s.tts_duration;  // earlier jobs' dubs have another format
+    const tts = (s.dub && s.dub.tts_duration) ?? s.tts_duration;  // a clip whose fit failed: its own length and the chunk's slot
     const slot = (s.dub && s.dub.slot) ?? chunkSlot(s, rec);
     if (tts != null) dbg(`TTS ${tts.toFixed(1)} s → slot ${slot.toFixed(1)} s`);
   }
@@ -2620,7 +2628,7 @@ function renderSegments(rec) {
   const list = $('segList');
   const segs = rec.segments;
   $('segCount').textContent = `${segs.length} segments`;
-  list.classList.toggle('busy', !!rec.legacy || RUNNING.includes(rec.status));  // no editing meanwhile
+  list.classList.toggle('busy', RUNNING.includes(rec.status));  // no editing meanwhile
   const rows = list.children;
   const same = rows.length === segs.length && segs.every((s, i) => Number(rows[i].dataset.id) === s.id);
   if (!same) {
@@ -2631,10 +2639,9 @@ function renderSegments(rec) {
       li.className = 'seg';
       li.dataset.id = s.id;
       li.style.setProperty('--c', color(s.speaker));
-      li.innerHTML = '<div class="seg-top"><span class="spk"></span><span class="time"></span><span class="dur"></span></div>' +
+      li.innerHTML = '<div class="seg-top"><span class="spk"></span><span class="time"></span><span class="dur dbg"></span></div>' +
         '<div class="seg-text"></div><div class="seg-tr" hidden></div><div class="seg-review" hidden></div><div class="seg-dub" hidden></div>' +
         '<div class="seg-edit" hidden></div>';
-      li.querySelector('.spk').textContent = `Speaker ${s.speaker}`;
       li.querySelector('.time').textContent = `${fmt(s.start)} – ${fmt(s.end)}`;
       li.querySelector('.dur').textContent = `${(s.end - s.start).toFixed(1)} s` + (s.parts > 1 ? ` · ${s.parts} pieces merged` : '');
       if (s.inner_pauses && s.inner_pauses.length) {  // the cuts Gemma joined: where, the pause, and why
@@ -2681,6 +2688,11 @@ function renderSegments(rec) {
         row.classList.add('fresh-dub');
       }
     }
+    const spkKey = `${s.speaker}|${rec.speakers.map(sp => sp.speaker + sp.face_url).join()}|${RUNNING.includes(rec.status)}`;
+    if (row.dataset.spkKey !== spkKey) {
+      row.dataset.spkKey = spkKey;
+      fillSpeaker(row, s, rec);
+    }
     const editKey = `${s.text_edited}|${s.translation_edited}|${s.retranslate}|${s.refresh}|${rec.stage}|${rec.status}|${JSON.stringify(rec.refresh)}|${!!rec.lipsync}`;
     if (row.dataset.editKey !== editKey) {
       row.dataset.editKey = editKey;
@@ -2701,6 +2713,40 @@ function renderSegments(rec) {
   });
 }
 
+// The segment's speaker: their face and a picker to give the segment to another of the run's speakers
+function fillSpeaker(row, s, rec) {
+  const el = row.querySelector('.spk');
+  el.style.setProperty('--c', color(s.speaker));
+  const sel = document.createElement('select');
+  sel.className = 'spk-pick';
+  sel.title = 'Give this segment to another speaker';
+  for (const sp of rec.speakers) sel.add(new Option(`Speaker ${sp.speaker}`, sp.speaker));
+  sel.value = s.speaker;
+  sel.disabled = RUNNING.includes(rec.status);
+  sel.addEventListener('click', e => e.stopPropagation());  // the row's click seeks the video
+  sel.addEventListener('change', () => setSegmentSpeaker(s.id, sel, s.speaker));
+  el.replaceChildren(speakerAvatar(rec.speakers.find(sp => sp.speaker === s.speaker) || { speaker: s.speaker }), sel);
+}
+
+async function setSegmentSpeaker(segId, sel, before) {
+  if (!current) return;
+  sel.disabled = true;
+  try {
+    const res = await fetch(`/v2/runs/${current.run_id}/segments/${segId}/speaker`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ speaker: Number(sel.value) }),
+    });
+    const rec = await readJson(res);
+    if (!res.ok) throw new Error(rec.detail || res.statusText);
+    showRecord(rec);
+  } catch (err) {
+    toast('Could not change the speaker: ' + err.message);
+    sel.value = before;
+    sel.disabled = false;
+  }
+}
+
 // --- speaker timeline: one lane per speaker, a playhead, click to seek ---
 
 function timelineDuration() {
@@ -2713,8 +2759,8 @@ function timelineDuration() {
 function renderTimeline(rec) {
   const dur = timelineDuration();
   const lanes = $('lanes');
-  const genders = rec.speakers.map(sp => `${sp.gender}${sp.gender_manual}`).join();
-  const key = `${rec.run_id}|${rec.segments.length}|${dur.toFixed(2)}|${genders}|${rec.legacy || RUNNING.includes(rec.status)}`;
+  const genders = rec.speakers.map(sp => `${sp.gender}${sp.gender_manual}${sp.face_url}`).join();
+  const key = `${rec.run_id}|${rec.segments.map(s => s.speaker).join()}|${dur.toFixed(2)}|${genders}|${RUNNING.includes(rec.status)}`;
   if (lanes.dataset.key !== key && dur > 0) {
     lanes.dataset.key = key;
     lanes.innerHTML = '';
@@ -2722,7 +2768,8 @@ function renderTimeline(rec) {
       const lane = document.createElement('div');
       lane.className = 'lane';
       lane.style.setProperty('--c', color(sp.speaker));
-      lane.innerHTML = `<div class="lane-label"><i></i>Speaker ${sp.speaker}</div><div class="lane-track"></div>`;
+      lane.innerHTML = `<div class="lane-label">Speaker ${sp.speaker}</div><div class="lane-track"></div>`;
+      lane.querySelector('.lane-label').prepend(speakerAvatar(sp));
       const gsel = genderSelect(rec, sp);
       if (gsel) lane.querySelector('.lane-label').append(gsel);
       const track = lane.querySelector('.lane-track');
@@ -2750,14 +2797,14 @@ function renderTimeline(rec) {
 }
 
 // A speaker's gender selector, shown in the lane label: preset from the detection ("unknown" means the voice has
-// to be picked later); null for an earlier job, from before gender detection.
+// to be picked later); null when the run has no detected gender.
 function genderSelect(rec, sp) {
   if (!sp.gender) return null;
   const sel = document.createElement('select');
   sel.title = sp.gender_manual ? 'Gender, set by you' : sp.gender_confidence != null ? `Gender, detected (${Math.round(sp.gender_confidence * 100)}% sure)` : 'Gender';
   for (const g of ['female', 'male', 'unknown']) sel.add(new Option(g, g));
   sel.value = sp.gender;
-  sel.disabled = rec.legacy || RUNNING.includes(rec.status);
+  sel.disabled = RUNNING.includes(rec.status);
   sel.addEventListener('change', () => setGender(sp.speaker, sel));
   return sel;
 }

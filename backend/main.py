@@ -1,15 +1,9 @@
-import copy
-import json
 import mimetypes
 import re
-import shutil
 import subprocess
 import threading
 import time
-import uuid
 from contextlib import asynccontextmanager
-from dataclasses import asdict
-from datetime import datetime
 from pathlib import Path
 
 import imageio_ffmpeg
@@ -18,7 +12,7 @@ import soundfile as sf
 import torch
 import torch.nn.functional as F
 import yaml
-from fastapi import Body, FastAPI, UploadFile, File, Form, HTTPException
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -28,12 +22,10 @@ from mel_band_roformer.inference import SafeLoaderWithTuple
 from ml_collections import ConfigDict
 
 try:
-    from . import asr, diarization, dubbing, gender, studio, translate, tts
+    from . import asr, samples, studio, translate, tts
 except ImportError:
     import asr
-    import diarization
-    import dubbing
-    import gender
+    import samples
     import studio
     import translate
     import tts
@@ -73,17 +65,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# Job records are replaced, never changed in place, so /status can serialise one while a step's
-# background thread moves on.
-jobs: dict[str, dict] = {}
-_jobs_lock = threading.Lock()
-
-# Statuses while a step runs in the background; a job in one of these can't start another step
-RUNNING = {
-    "uploaded", "trimming", "extracting_audio", "separating", "diarizing", "chunking", "transcribing",
-    "translating", "synthesizing", "dubbing",
-}
 
 _separators: dict[str, tuple[torch.nn.Module, ConfigDict]] = {}
 _separator_lock = threading.Lock()  # a request arriving during the warm-up waits for it, not a second load
@@ -199,48 +180,6 @@ def _warm_up_separator():
         print(f"Mel-Band RoFormer warm-up failed: {exc}", flush=True)
 
 
-def job_dir(job_id: str) -> Path:
-    return STORAGE_DIR / job_id
-
-
-def _update(job_id: str, /, **fields):
-    """Replace the job record with a copy that has `fields` set. `job_id` is positional-only, so the
-    record's own "job_id" field can be among `fields`."""
-    with _jobs_lock:
-        jobs[job_id] = {**jobs.get(job_id, {}), **fields}
-
-
-def _claim(job_id: str, status: str) -> bool:
-    """Set the job to `status` unless a step is already running. Returns whether it was set."""
-    with _jobs_lock:
-        record = jobs.get(job_id, {})
-        if record.get("status") in RUNNING:
-            return False
-        jobs[job_id] = {**{k: v for k, v in record.items() if k != "error"}, "status": status}
-        return True
-
-
-def _start(job_id: str, step, *args):
-    """Run a step in a background thread; the UI follows it by polling /status."""
-
-    def run():
-        try:
-            step(job_id, *args)
-        except Exception as exc:
-            _update(job_id, status="error", error=str(exc))
-
-    threading.Thread(target=run, daemon=True).start()
-
-
-def _progress(job_id: str, chunks: list[dict], field: str, done):
-    """Callback for a stage: publishes a snapshot of the chunks and how many are `done`."""
-
-    def report():
-        _update(job_id, chunks=copy.deepcopy(chunks), **{field: sum(1 for c in chunks if done(c))})
-
-    return report
-
-
 @app.get("/languages")
 async def languages():
     return {
@@ -254,215 +193,16 @@ async def tts_options():
     return tts.options()
 
 
-@app.post("/upload")
-async def upload(
-    file: UploadFile = File(...),
-    language: str = Form(...),
-    target_language: str = Form(...),
-    range_start: float | None = Form(None),
-    range_end: float | None = Form(None),
-):
-    """Step 1: (trim to the chosen portion,) separation, diarization, chunking and ASR, in the background.
-    Returns at once; /status shows the progress. Stops at status "transcribed" with a checkpoint saved;
-    POST /translate is the next step."""
-    if language not in asr.LANGUAGES:
-        raise HTTPException(status_code=400, detail=f"unsupported language: {language}")
-    if target_language not in translate.LANGUAGES:
-        raise HTTPException(status_code=400, detail=f"unsupported target language: {target_language}")
-    portion = None
-    if range_start is not None or range_end is not None:
-        start = max(range_start or 0.0, 0.0)
-        if range_end is not None and range_end <= start:
-            raise HTTPException(status_code=400, detail="the portion's end must be after its start")
-        portion = [round(start, 3), None if range_end is None else round(range_end, 3)]
+@app.get("/tts-sample/{lang}/{voice}.wav")
+def tts_sample(lang: str, voice: str):
+    """`voice` reading the sample sentence in `lang` (samples.py; made the first time it's asked for)."""
     try:
-        # fail before the slow stages if a key is missing
-        asr.api_key("asr")
-        asr.api_key("translate")
-        asr.api_key("tts")
-    except RuntimeError as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
-
-    job_id = uuid.uuid4().hex
-    jdir = job_dir(job_id)
-    jdir.mkdir(parents=True, exist_ok=True)
-
-    # a trimmed upload is kept as original.*; input.* is always the video the pipeline works on
-    suffix = Path(file.filename).suffix or ".mp4"
-    upload_path = jdir / f"{'original' if portion else 'input'}{suffix}"
-    with upload_path.open("wb") as f:
-        shutil.copyfileobj(file.file, f)
-
-    _update(
-        job_id,
-        status="uploaded",
-        job_id=job_id,
-        language=language,
-        target_language=target_language,
-        range=portion,
-    )
-    _start(job_id, process_source, upload_path, jdir, language, target_language, portion)
-    return jobs[job_id]
-
-
-@app.post("/translate/{job_id}")
-def translate_job(job_id: str):
-    """Step 2: machine translation of every transcribed chunk, in the background. Stops at status
-    "translated"; POST /continue is the next step. A job that is already translated is returned as it is."""
-    jdir, meta = _load_job(job_id)
-    if meta.get("translated"):
-        return jobs[job_id]
-    if not _claim(job_id, "translating"):
-        raise HTTPException(status_code=409, detail="a step is already running for this job")
-    _start(job_id, process_translate, jdir, meta)
-    return jobs[job_id]
-
-
-@app.post("/continue/{job_id}")
-def continue_job(job_id: str, body: dict = Body(default={})):
-    """Step 3: TTS and dubbing with the chosen voices, in the background (translating first if step 2
-    hasn't run). Body: {"voices": {"<speaker>": "<voice>", ...}}. Speakers left out get a voice
-    automatically. Can be called again with other voices: only TTS and dubbing re-run."""
-    jdir, meta = _load_job(job_id)
-
-    voices = {}
-    for speaker, voice in (body.get("voices") or {}).items():
-        if voice:
-            if voice not in tts.ALL_VOICES:
-                raise HTTPException(status_code=400, detail=f"unknown voice: {voice}")
-            voices[int(speaker)] = voice
-
-    if not _claim(job_id, "synthesizing" if meta.get("translated") else "translating"):
-        raise HTTPException(status_code=409, detail="a step is already running for this job")
-    _start(job_id, process_dub, jdir, meta, voices)
-    return jobs[job_id]
-
-
-@app.get("/checkpoints")
-def checkpoints():
-    """Jobs with a checkpoint (transcribed or further) on disk, newest first."""
-    out = []
-    for d in sorted(STORAGE_DIR.iterdir(), key=lambda d: d.stat().st_mtime, reverse=True):
-        meta_path = d / "meta.json"
-        if not (JOB_ID.match(d.name) and meta_path.exists() and (d / "chunks.json").exists()):
-            continue
-        meta = json.loads(meta_path.read_text())
-        out.append(
-            {
-                "job_id": d.name,
-                "modified": datetime.fromtimestamp(d.stat().st_mtime).isoformat(timespec="seconds"),
-                "language": meta["language"],
-                "target_language": meta["target_language"],
-                "range": meta.get("range"),
-                "stage": _stage(d, meta),
-                "chunks": len(json.loads((d / "chunks.json").read_text())),
-            }
-        )
-    return out[:30]
-
-
-@app.get("/checkpoint/{job_id}")
-def load_checkpoint(job_id: str):
-    """A job's state: from memory while a step is running, otherwise rebuilt from its checkpoint on disk
-    (status = the last finished stage: transcribed, translated or done)."""
-    jdir, meta = _load_job(job_id)
-    if jobs[job_id].get("status") not in RUNNING:
-        record = _record(job_id, jdir, meta, _load_chunks(jdir))
-        _update(job_id, **record, status=record["stage"])
-    return jobs[job_id]
-
-
-def _load_chunks(jdir: Path) -> list[dict]:
-    return json.loads((jdir / "chunks.json").read_text())
-
-
-def _load_job(job_id: str):
-    """A transcribed job's folder and meta.json. Puts the job back in memory after a restart."""
-    jdir = job_dir(job_id)
-    meta_path = jdir / "meta.json"
-    if not JOB_ID.match(job_id) or not meta_path.exists() or not (jdir / "chunks.json").exists():
-        raise HTTPException(status_code=404, detail="no transcribed job with this id")
-    meta = json.loads(meta_path.read_text())
-    if job_id not in jobs:
-        record = _record(job_id, jdir, meta, _load_chunks(jdir))
-        _update(job_id, **record, status=record["stage"])
-    return jdir, meta
-
-
-def _stage(jdir: Path, meta: dict) -> str:
-    """The last finished step: transcribed, translated, or done (dubbed)."""
-    if not meta.get("translated"):
-        return "transcribed"
-    return "done" if (jdir / "dubbed_audio.wav").exists() else "translated"
-
-
-def _speakers(chunks, genders=None):
-    """Per speaker: chunk count, seconds of speech, the longest chunk as a sample to listen to, and the
-    detected gender ("female", "male", "unknown"; None for jobs from before gender detection)."""
-    genders = genders or {}
-    out = {}
-    for c in chunks:
-        s = out.setdefault(c["speaker"], {"speaker": c["speaker"], "chunks": 0, "seconds": 0.0, "sample": c})
-        s["chunks"] += 1
-        s["seconds"] += c["end"] - c["start"]
-        if c["end"] - c["start"] > s["sample"]["end"] - s["sample"]["start"]:
-            s["sample"] = c
-    return [
-        {
-            "speaker": s["speaker"],
-            "chunks": s["chunks"],
-            "seconds": round(s["seconds"], 1),
-            "sample_start": s["sample"]["start"],
-            "sample_end": s["sample"]["end"],
-            "sample_text": s["sample"].get("text"),
-            "gender": genders.get(s["speaker"], {}).get("gender"),
-            "gender_confidence": genders.get(s["speaker"], {}).get("confidence"),
-        }
-        for s in sorted(out.values(), key=lambda s: s["speaker"])
-    ]
-
-
-def _urls(job_id):
-    return {
-        "input_url": f"/download/{job_id}/input",
-        "vocals_url": f"/download/{job_id}/vocals",
-        "bg_noise_url": f"/download/{job_id}/bg_noise",
-        "diarization_url": f"/download/{job_id}/diarization",
-        "chunks_url": f"/download/{job_id}/chunks",
-        "pauses_url": f"/download/{job_id}/pauses",
-    }
-
-
-def _record(job_id: str, jdir: Path, meta: dict, chunks: list[dict]) -> dict:
-    """The job state after a finished step, or loaded from its checkpoint."""
-    speakers = sorted({c["speaker"] for c in chunks})
-    record = {
-        "job_id": job_id,
-        "stage": _stage(jdir, meta),
-        "language": meta["language"],
-        "target_language": meta["target_language"],
-        "range": meta.get("range"),
-        **meta["source"],
-        "speakers": _speakers(chunks, gender.load_details(jdir)),
-        "suggested_voices": tts.suggest_voices(jdir, speakers, meta["target_language"]),
-        **_urls(job_id),
-        "chunks": copy.deepcopy(chunks),
-    }
-    tr = meta.get("translation")
-    if tr:
-        record.update(
-            translation_seconds=tr.get("seconds"),
-            translation_failed=tr["failed"],
-            translation_requests=tr["requests"],
-            translation_rate_limits=tr["rate_limits"],
-        )
-    if record["stage"] == "done":
-        record.update(
-            dubbed_audio_url=f"/download/{job_id}/dubbed_audio",
-            dubbed_vocals_url=f"/download/{job_id}/dubbed_vocals",
-            dubbed_video_url=f"/download/{job_id}/dubbed_video",
-        )
-    return record
+        path = samples.clip(lang, voice)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    except Exception as exc:
+        raise HTTPException(502, f"could not make the sample: {exc}")
+    return FileResponse(path, media_type="audio/wav")
 
 
 def _trim(src: Path, dst: Path, start: float, end: float | None):
@@ -529,145 +269,18 @@ def separate(audio_path: Path, jdir: Path) -> Path:
     return vocals_path
 
 
-def process_source(job_id: str, upload_path: Path, jdir: Path, language: str, target_language: str, portion):
-    """Step 1: trim to the portion (if any), extract audio, separate, diarize, chunk, transcribe.
-    Saves the checkpoint (meta.json + chunks.json) that steps 2 and 3 start from."""
-    video_path = upload_path
-    if portion:
-        _update(job_id, status="trimming")
-        video_path = jdir / "input.mp4"
-        _trim(upload_path, video_path, *portion)
-
-    _update(job_id, status="extracting_audio", input_url=f"/download/{job_id}/input")
-
-    audio_path = extract_audio(video_path, jdir)
-
-    _update(job_id, status="separating")
-
-    start = time.perf_counter()
-    vocals_path = separate(audio_path, jdir)
-    elapsed = time.perf_counter() - start
-
-    _update(job_id, status="diarizing")
-
-    start = time.perf_counter()
-    turns = diarization.diarize_vocals(jdir, vocals_path, FFMPEG_BIN)
-
-    _update(job_id, status="chunking")
-
-    chunks = diarization.make_chunks(jdir, turns)
-    diarization_elapsed = time.perf_counter() - start
-
-    # the segments appear in the UI now, and fill with text as ASR returns each one
-    _update(job_id, status="transcribing", chunks=copy.deepcopy(chunks), asr_done=0, asr_total=len(chunks))
-
-    start = time.perf_counter()
-    asr_failed = asr.transcribe_chunks(
-        jdir, chunks, language,
-        progress=_progress(job_id, chunks, "asr_done", lambda c: c.get("text") is not None or c.get("error")),
-    )
-    (jdir / "chunks_asr_raw.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
-    try:  # the short segments first, so each keeps its own punctuated text after the merge
-        asr.punctuate_chunks(jdir, chunks, language)
-    except Exception:  # no OpenRouter key or a failed request: the transcripts stay as they are
-        pass
-    chunks = asr.merge_chunks(chunks)
-    (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
-    asr_failed = sum(1 for c in chunks if c.get("error"))
-    asr_elapsed = time.perf_counter() - start
-
-    meta = {
-        "language": language,
-        "target_language": target_language,
-        "video": video_path.name,
-        "range": portion,
-        "translated": False,
-        "source": {
-            "elapsed_seconds": round(elapsed, 2),
-            "diarization_seconds": round(diarization_elapsed, 2),
-            "asr_seconds": round(asr_elapsed, 2),
-            "asr_failed": asr_failed,
-            "num_speakers": len({t[0] for t in turns}),
-        },
-    }
-    (jdir / "meta.json").write_text(json.dumps(meta, indent=2))
-
-    _update(job_id, **_record(job_id, jdir, meta, chunks), status="transcribed")
+RUN_ID = re.compile(r"^[0-9a-f]{32}$")
 
 
-def process_translate(job_id: str, jdir: Path, meta: dict, chunks: list[dict] | None = None):
-    """Step 2: translate every transcribed chunk, publishing each batch as it returns."""
-    if chunks is None:
-        chunks = _load_chunks(jdir)
-    _update(
-        job_id,
-        status="translating",
-        chunks=copy.deepcopy(chunks),
-        translate_done=0,
-        translate_total=sum(1 for c in chunks if c.get("text")),
-    )
-
-    start = time.perf_counter()
-    tr = translate.translate_chunks(
-        jdir, chunks, meta["language"], meta["target_language"],
-        progress=_progress(
-            job_id, chunks, "translate_done", lambda c: c.get("translation") is not None or c.get("translation_error")
-        ),
-    )
-    elapsed = time.perf_counter() - start
-
-    meta["translated"] = True
-    meta["translation"] = {k: tr[k] for k in ("failed", "requests", "rate_limits")}
-    meta["translation"]["seconds"] = round(elapsed, 2)
-    (jdir / "meta.json").write_text(json.dumps(meta, indent=2))
-
-    _update(job_id, **_record(job_id, jdir, meta, chunks), status="translated")
-    return chunks
-
-
-def process_dub(job_id: str, jdir: Path, meta: dict, voices: dict):
-    """Step 3: synthesize with the chosen voices, publishing each chunk as it's done, then fit and mix the
-    dub. Translates first if step 2 hasn't run."""
-    chunks = _load_chunks(jdir)
-    if not meta.get("translated"):
-        process_translate(job_id, jdir, meta, chunks)
-
-    _update(job_id, status="synthesizing", tts_done=0, tts_total=sum(1 for c in chunks if c.get("translation")))
-
-    start = time.perf_counter()
-    speech = tts.synthesize_chunks(
-        jdir, chunks, meta["target_language"], voices,
-        progress=_progress(job_id, chunks, "tts_done", lambda c: c.get("tts_file") or c.get("tts_error")),
-    )
-    tts_elapsed = time.perf_counter() - start
-
-    _update(job_id, status="dubbing")
-
-    start = time.perf_counter()
-    dub = dubbing.build_dub(jdir, chunks, jdir / meta["video"], FFMPEG_BIN)
-    dub_elapsed = time.perf_counter() - start
-
-    _update(
-        job_id,
-        **_record(job_id, jdir, meta, chunks),
-        status="done",
-        tts_seconds=round(tts_elapsed, 2),
-        tts_failed=speech["failed"],
-        tts_voices=speech["voices"],
-        dub_seconds=round(dub_elapsed, 2),
-        dub=dub,
-    )
-
-
-@app.get("/status/{job_id}")
-async def status(job_id: str):
-    if job_id not in jobs:
-        raise HTTPException(status_code=404, detail="job not found")
-    return jobs[job_id]
+def job_dir(job_id: str) -> Path:
+    if not RUN_ID.match(job_id):
+        raise HTTPException(status_code=404, detail="file not found")
+    return STORAGE_DIR / job_id
 
 
 @app.get("/download/{job_id}/{stem}")
 async def download(job_id: str, stem: str):
+    """A studio run's files: the video it works on, its stems and its dub."""
     if stem == "input":  # the video the pipeline works on (the trimmed portion if one was chosen)
         path = next(job_dir(job_id).glob("input.*"), None)
         if path is None:
@@ -690,103 +303,7 @@ async def download(job_id: str, stem: str):
     return FileResponse(path, media_type=media_type, filename=filename)
 
 
-@app.get("/download/{job_id}/tts/{chunk_id}")
-async def download_tts(job_id: str, chunk_id: int):
-    path = job_dir(job_id) / "tts" / f"{chunk_id:04d}.wav"
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="file not found")
-    return FileResponse(path, media_type="audio/wav", filename=path.name)
-
-
-# --- Debug: re-fit the dub of a finished job with other FitParams, from the stored TTS clips (no API calls) ---
-
-JOB_ID = re.compile(r"^[0-9a-f]{32}$")
-DEBUG_FILES = {"dubbed_audio.wav", "dubbed_vocals.wav", "dubbed.mp4", "fit.json", "params.json"}
-
-
-def _debug_job_dir(job_id: str) -> Path:
-    jdir = job_dir(job_id)
-    if not JOB_ID.match(job_id) or not (jdir / "chunks.json").exists() or not (jdir / "tts").is_dir():
-        raise HTTPException(status_code=404, detail="no finished run with TTS for this job")
-    return jdir
-
-
-@app.get("/debug/jobs")
-def debug_jobs():
-    """Finished runs that have stored TTS clips, newest first."""
-    runs = []
-    for d in sorted(STORAGE_DIR.iterdir(), key=lambda d: d.stat().st_mtime, reverse=True):
-        if JOB_ID.match(d.name) and (d / "chunks.json").exists() and (d / "tts").is_dir():
-            runs.append(
-                {
-                    "job_id": d.name,
-                    "modified": datetime.fromtimestamp(d.stat().st_mtime).isoformat(timespec="seconds"),
-                    "chunks": len(json.loads((d / "chunks.json").read_text())),
-                }
-            )
-    return runs[:20]
-
-
-@app.get("/debug/job/{job_id}")
-def debug_job(job_id: str):
-    """State of a run: its chunks (with the pipeline's fit), default and last-used debug params."""
-    jdir = _debug_job_dir(job_id)
-    debug_dir = jdir / "debug"
-    last = debug_dir / "params.json"
-    return {
-        "job_id": job_id,
-        "chunks": json.loads((jdir / "chunks.json").read_text()),
-        "defaults": asdict(dubbing.FitParams()),
-        "presets": {name: asdict(dubbing.params_from(values)) for name, values in dubbing.PRESETS.items()},
-        "last_params": json.loads(last.read_text()) if last.exists() else None,
-        "input_url": f"/download/{job_id}/input",
-        "dubbed_audio_url": f"/download/{job_id}/dubbed_audio" if (jdir / "dubbed_audio.wav").exists() else None,
-        "debug_audio_url": (
-            f"/debug/file/{job_id}/dubbed_audio.wav" if (debug_dir / "dubbed_audio.wav").exists() else None
-        ),
-    }
-
-
-@app.post("/debug/refit/{job_id}")
-def debug_refit(job_id: str, body: dict = Body(default={})):
-    """Re-run only the dubbing stage with the given params. Outputs go to <job>/debug/; the run's own
-    outputs and chunks.json are left as they are."""
-    jdir = _debug_job_dir(job_id)
-    params = dubbing.params_from(body.get("params"))
-    chunks = json.loads((jdir / "chunks.json").read_text())
-    video = next(jdir.glob("input.*"), None)
-    write_video = bool(body.get("write_video")) and video is not None
-
-    start = time.perf_counter()
-    stats = dubbing.build_dub(
-        jdir, chunks, video, FFMPEG_BIN, params, out_dir=jdir / "debug", write_video=write_video, write_chunks=False
-    )
-    elapsed = time.perf_counter() - start
-
-    debug_dir = jdir / "debug"
-    (debug_dir / "params.json").write_text(json.dumps(asdict(params), indent=2))
-    fits = [{"id": c["id"], "dub": c.get("dub"), "dub_error": c.get("dub_error")} for c in chunks]
-    (debug_dir / "fit.json").write_text(json.dumps({"stats": stats, "chunks": fits}, indent=2))
-
-    t = int(time.time())
-    return {
-        "stats": stats,
-        "seconds": round(elapsed, 2),
-        "chunks": chunks,
-        "dubbed_audio_url": f"/debug/file/{job_id}/dubbed_audio.wav?t={t}",
-        "dubbed_video_url": f"/debug/file/{job_id}/dubbed.mp4?t={t}" if write_video else None,
-    }
-
-
-@app.get("/debug/file/{job_id}/{name}")
-def debug_file(job_id: str, name: str):
-    path = _debug_job_dir(job_id) / "debug" / name
-    if name not in DEBUG_FILES or not path.exists():
-        raise HTTPException(status_code=404, detail="file not found")
-    return FileResponse(path, media_type=mimetypes.guess_type(name)[0] or "application/octet-stream", filename=name)
-
-
-# --- Studio flow (/v2): upload → diarize, then ASR on request, with past runs (see pipeline_final.md) ---
+# --- Studio flow (/v2): upload → diarize, then ASR on request, with past runs ---
 
 studio.configure(STORAGE_DIR, FFMPEG_BIN, trim=_trim, extract_audio=extract_audio, separate=separate)
 app.include_router(studio.router)

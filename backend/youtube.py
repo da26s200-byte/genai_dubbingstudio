@@ -1,4 +1,4 @@
-"""YouTube downloads for the studio (see pipeline_final.md). A link is first probed (title, length,
+"""YouTube downloads for the studio (see pipeline.md). A link is first probed (title, length,
 thumbnail; nothing downloaded), so the user can pick the part of the video they want. Only that part is then
 downloaded, into storage/_youtube/<fetch_id>/. The UI then creates a run from the fetch straight away, which
 moves the file into the run's folder.

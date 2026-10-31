@@ -12,3 +12,6 @@ storage/
 # python
 __pycache__/
 *.pyc
+
+# downloaded model weights
+models/

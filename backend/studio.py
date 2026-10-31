@@ -1,16 +1,17 @@
-"""Studio flow (/v2, see pipeline_final.md): upload → separate → diarize → cut each speaker's turns at their
+"""Studio flow (/v2): upload → separate → diarize → cut each speaker's turns at their
 pauses (cuts.py), then stop and wait for the user; on request, ASR, with every segment published as soon as its
 transcript comes back (failed ones tried once more a few minutes later), then Gemma judges every cut between two
-segments of one speaker and the cuts it joins are merged, the merged chunks are punctuated, then (if a target
+segments of one speaker and the cuts it joins are merged, the merged chunks are cleaned (punctuation, capitals,
+misheard words, fillers; asr.punctuate_chunks), then (if a target
 language was picked) batched translation, published batch by batch, then a check of the translations by an
 LLM (review.py) that rewrites the ones that would run long or read wrongly (run again on request); on request, a dub: TTS per segment
 with the voices the user picked, each chunk fitted on its own (dubbing.FIT_DESCRIPTION), mixed with the
-background; on request, lip-sync of the dubbed video (lipsync/, see lipsync_plan.md). Every finished step is
+background; on request, lip-sync of the dubbed video (lipsync/). Every finished step is
 saved, so past runs reopen where they stopped without redoing anything.
 
-Reuses the pipeline's components (trim / audio extraction / Demucs from main.py, diarization.py, cuts.py,
-asr.py, translate.py, review.py, tts.py, dubbing.py).
-Runs live in storage/ next to the legacy jobs, with their own run.json; legacy jobs are listed read-only."""
+Reuses the pipeline's components (trim / audio extraction / Mel-Band RoFormer separation from main.py,
+diarization.py, cuts.py, asr.py, translate.py, review.py, tts.py, dubbing.py). Each run is a folder in storage/
+with its run.json."""
 
 import json
 import re
@@ -26,13 +27,14 @@ from fastapi import APIRouter, Body, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 
 try:
-    from . import asr, cuts, diarization, dubbing, gender, review, translate, tts, youtube
+    from . import asr, cuts, diarization, dubbing, gender, portraits, review, translate, tts, youtube
 except ImportError:
     import asr
     import cuts
     import diarization
     import dubbing
     import gender
+    import portraits
     import review
     import translate
     import tts
@@ -118,36 +120,9 @@ def _save_info(jdir: Path, info: dict):
 
 
 def _read_info(jdir: Path) -> dict | None:
-    """run.json of a studio run; for a legacy job (meta.json, already transcribed) an equivalent built
-    from its meta.json. None if the folder holds neither (or a legacy job that never finished ASR)."""
+    """run.json of a studio run; None if the folder has none."""
     if (jdir / "run.json").exists():
         return json.loads((jdir / "run.json").read_text())
-    meta_path = jdir / "meta.json"
-    if meta_path.exists() and (jdir / "chunks.json").exists() and (jdir / "diarization.json").exists():
-        meta = json.loads(meta_path.read_text())
-        src = meta.get("source", {})
-        tr = meta.get("translation") or {}
-        translated = bool(meta.get("translated"))
-        return {
-            "run_id": jdir.name,
-            "name": f"Earlier job {jdir.name[:8]}",
-            "created": datetime.fromtimestamp(meta_path.stat().st_mtime).isoformat(timespec="seconds"),
-            "language": meta["language"],
-            "range": meta.get("range"),
-            "video": meta.get("video"),
-            "stage": "translated" if translated else "transcribed",
-            "target_language": meta.get("target_language") if translated else None,
-            "num_speakers": src.get("num_speakers"),
-            "timings": {
-                "separation": src.get("elapsed_seconds"),
-                "diarization": src.get("diarization_seconds"),
-                "asr": src.get("asr_seconds"),
-                "translation": tr.get("seconds"),
-            },
-            "asr_failed": src.get("asr_failed"),
-            "translation_failed": tr.get("failed"),
-            "legacy": True,
-        }
     return None
 
 
@@ -172,7 +147,7 @@ def _segments(chunks: list[dict]) -> list[dict]:
             "error": c.get("error"),
             "parts": len(subs),
             "inner_pauses": [
-                {"at": a["end"], "duration": round(b["start"] - a["end"], 3), "reason": a.get("cut_reason")}
+                {"at": a["end"], "duration": round(b["start"] - a["end"], 3), "reason": a.get("short_reason") or a.get("cut_reason")}
                 for a, b in zip(subs, subs[1:])
             ],
             "translation": c.get("translation"),
@@ -216,10 +191,10 @@ def _unmerge(chunks: list[dict]) -> list[dict]:
     return [dict(s) for c in chunks for s in c.get("sub_chunks", [c])]
 
 
-def _merge_again(before: list[dict], shorts: list[dict], joins: set[int]) -> list[dict]:
-    """merge_chunks across the cuts in `joins`, keeping what each merged chunk had in the earlier pass (translation,
-    check, speech, dub). A chunk whose text changed is marked for translating again."""
-    merged = asr.merge_chunks(shorts, joins=joins)
+def _merge_again(before: list[dict], shorts: list[dict], joins: set[int], commas: set[int] | None = None) -> list[dict]:
+    """merge_chunks across the cuts in `joins` (a comma at those in `commas`), keeping what each merged chunk had in
+    the earlier pass (translation, check, speech, dub). A chunk whose text changed is marked for translating again."""
+    merged = asr.merge_chunks(shorts, joins=joins, commas=commas)
     old = {c["id"]: c for c in before if c.get("sub_chunks")}
     for c in merged:
         prev = old.get(c["id"])
@@ -325,9 +300,11 @@ def _unstale(info: dict, *names: str):
     info["stale"] = sorted(set(info.get("stale", [])) - set(names))
 
 
-def _speakers(chunks: list[dict], genders: dict) -> list[dict]:
-    """Per speaker: segment count, seconds of speech and the detected gender ("female", "male", "unknown";
-    None for runs from before gender detection)."""
+def _speakers(run_id: str, chunks: list[dict]) -> list[dict]:
+    """Per speaker: segment count, seconds of speech, the detected gender ("female", "male", "unknown";
+    None when diarization.json has none) and the URL of their face (portraits.py; None without one)."""
+    jdir = _run_dir(run_id)
+    genders, faces = gender.load_details(jdir), portraits.load(jdir)
     out: dict[int, dict] = {}
     for c in _segments(chunks):
         s = out.setdefault(c["speaker"], {"speaker": c["speaker"], "segments": 0, "seconds": 0.0})
@@ -340,6 +317,8 @@ def _speakers(chunks: list[dict], genders: dict) -> list[dict]:
             "gender": genders.get(s["speaker"], {}).get("gender"),
             "gender_confidence": genders.get(s["speaker"], {}).get("confidence"),
             "gender_manual": bool(genders.get(s["speaker"], {}).get("manual")),
+            "face_url": f"/v2/runs/{run_id}/speakers/{s['speaker']}/face?v={faces[s['speaker']]}"
+            if s["speaker"] in faces else None,
         }
         for s in sorted(out.values(), key=lambda s: s["speaker"])
     ]
@@ -381,8 +360,8 @@ def _tts_done(chunks: list[dict]) -> int:
 
 def _voices(jdir: Path, info: dict, chunks: list[dict]) -> dict:
     """A voice per speaker, as {"1": voice}: the last dub's voices, the others assigned automatically by the
-    detected gender (None where the gender is unknown: the user picks)."""
-    speakers = sorted({c["speaker"] for c in chunks})
+    detected gender, the longest speaker first (None where the gender is unknown: the user picks)."""
+    speakers = tts.by_talk_time(chunks)  # the longest speaker gets the best voice
     chosen = {int(s): v for s, v in (info.get("voices") or {}).items()}
     return tts.suggest_voices(jdir, speakers, info.get("target_language"), chosen)
 
@@ -397,7 +376,6 @@ def _record(run_id: str, info: dict, chunks: list[dict]) -> dict:
         "language_name": asr.LANGUAGES.get(info["language"], info["language"]),
         "range": info.get("range"),
         "stage": info["stage"],
-        "legacy": bool(info.get("legacy")),
         "stale": info.get("stale", []),
         "timings": info.get("timings", {}),
         "asr_failed": info.get("asr_failed"),
@@ -406,7 +384,7 @@ def _record(run_id: str, info: dict, chunks: list[dict]) -> dict:
         "translation_failed": info.get("translation_failed"),
         "num_speakers": info.get("num_speakers"),
         "input_url": f"/download/{run_id}/input",
-        "speakers": _speakers(chunks, gender.load_details(_run_dir(run_id))),
+        "speakers": _speakers(run_id, chunks),
         "segments": _segments(chunks),
         "asr_done": _asr_done(chunks),
         "asr_total": len(_segments(chunks)),
@@ -455,7 +433,6 @@ def _summary(record: dict) -> dict:
         "target_language": record.get("target_language"),
         "segments": len(record.get("segments") or []),
         "num_speakers": record.get("num_speakers"),
-        "legacy": record.get("legacy", False),
     }
 
 
@@ -594,7 +571,6 @@ async def create_run(
         **{k: info[k] for k in ("run_id", "name", "created", "language", "range", "stage")},
         language_name=asr.LANGUAGES[language],
         status="uploaded",
-        legacy=False,
         segments=[],
         speakers=[],
         timings={},
@@ -636,8 +612,6 @@ def transcribe_run(run_id: str, body: dict = Body(default={})):
     redo = bool(body.get("redo"))
     if _reached(info, "transcribed") and not redo:
         return runs[run_id]
-    if info.get("legacy"):
-        raise HTTPException(status_code=403, detail="earlier jobs are read-only in the studio")
     language = body.get("language") or None
     if language is not None and language not in asr.LANGUAGES:
         raise HTTPException(status_code=400, detail=f"unsupported language: {language}")
@@ -663,8 +637,6 @@ def translate_run(run_id: str, body: dict = Body(default={})):
     {"redo": true}: then every segment is translated (and checked) again, optionally to another target.
     The dub and lip-sync are kept but marked outdated until they are run again."""
     jdir, info, _ = _load(run_id)
-    if info.get("legacy"):
-        raise HTTPException(status_code=403, detail="earlier jobs are read-only in the studio")
     redo = bool(body.get("redo"))
     if _reached(info, "translated") and not redo:
         return runs[run_id]
@@ -693,8 +665,6 @@ def set_review_prompt(run_id: str, body: dict = Body(default={})):
     default text, goes back to the default. {source} and {target} in it are replaced by the language names.
     Nothing is run: POST /review uses it."""
     jdir, info, _ = _load(run_id)
-    if info.get("legacy"):
-        raise HTTPException(status_code=403, detail="earlier jobs are read-only in the studio")
     prompt = str(body.get("prompt") or "").strip()
     if len(prompt) > review.MAX_PROMPT_CHARS:
         raise HTTPException(status_code=400, detail=f"the prompt is longer than {review.MAX_PROMPT_CHARS} characters")
@@ -718,8 +688,6 @@ def review_run(run_id: str, body: dict = Body(default={})):
     failed. With {"redo": true} every edit is undone first and all segments are checked again. A dubbed run
     keeps its dub, marked outdated if the check changed any translation."""
     jdir, info, chunks = _load(run_id)
-    if info.get("legacy"):
-        raise HTTPException(status_code=403, detail="earlier jobs are read-only in the studio")
     if not _reached(info, "translated"):
         raise HTTPException(status_code=409, detail="translate the run first")
     if info.get("target_language") == info["language"]:
@@ -747,8 +715,6 @@ def _edit_segment(run_id: str, seg_id: int, stage: str, edit):
     """Load the run, check it's editable, apply `edit(info, chunk, segment)` to the short segment `seg_id` and its
     merged chunk, and save chunks.json."""
     jdir, info, _ = _load(run_id)
-    if info.get("legacy"):
-        raise HTTPException(status_code=403, detail="earlier jobs are read-only in the studio")
     if not _reached(info, stage):
         raise HTTPException(status_code=409, detail=f"the run isn't {stage} yet")
     with _lock:  # held throughout, so no step can start meanwhile
@@ -813,14 +779,37 @@ def edit_translation(run_id: str, seg_id: int, body: dict = Body(default={})):
     return _edit_segment(run_id, seg_id, "translated", edit)
 
 
+@router.put("/runs/{run_id}/segments/{seg_id}/speaker")
+def edit_speaker(run_id: str, seg_id: int, body: dict = Body(default={})):
+    """Give a segment to another of the run's speakers: body {"speaker": n}. A merged chunk moves whole. In a
+    dubbed run the segment is marked `refresh`: POST .../refresh redoes its speech with its new speaker's voice,
+    and its lip-sync for both speakers (`moved_from` keeps the earlier ones, whose old clips there must go)."""
+    speaker = body.get("speaker")
+    _, _, chunks = _load(run_id)
+    if not isinstance(speaker, int) or speaker not in {c["speaker"] for c in chunks}:
+        raise HTTPException(status_code=400, detail="speaker must be one of the run's speakers")
+
+    def edit(info, c, s):
+        if c["speaker"] == speaker:
+            return
+        if info["stage"] == "dubbed":
+            c["moved_from"] = sorted({*c.get("moved_from", []), c["speaker"]} - {speaker})
+        for unit in [c, *(c.get("sub_chunks") or [])]:
+            unit["speaker"] = speaker
+        if info["stage"] == "dubbed":
+            _set_flag(c, c, "refresh")
+
+    _edit_segment(run_id, seg_id, "diarized", edit)
+    _set(run_id, speakers=_speakers(run_id, json.loads((_run_dir(run_id) / "chunks.json").read_text())))
+    return runs[run_id]
+
+
 @router.post("/runs/{run_id}/segments/{seg_id}/refresh")
 def refresh_segment(run_id: str, seg_id: int):
     """Redo one edited segment (marked `refresh`) and nothing else: its translation if its transcript was
     edited, then, in a dubbed run, its speech with the run's voices and style, its fit spliced into the dub, and, if the run was lip-synced, the lip-sync of its part. Status "refreshing"; the record's
     `refresh` = {segment, step} says which part is running."""
     jdir, info, chunks = _load(run_id)
-    if info.get("legacy"):
-        raise HTTPException(status_code=403, detail="earlier jobs are read-only in the studio")
     c, _ = _find(chunks, seg_id)  # the merged chunk is translated and dubbed as one, so it is refreshed whole
     if c is None:
         raise HTTPException(status_code=404, detail="no segment with this id")
@@ -849,8 +838,6 @@ def set_speaker_gender(run_id: str, speaker: int, body: dict = Body(default={}))
     if gender_value not in ("female", "male", "unknown"):
         raise HTTPException(status_code=400, detail='gender must be "female", "male" or "unknown"')
     jdir, info, chunks = _load(run_id)
-    if info.get("legacy"):
-        raise HTTPException(status_code=403, detail="earlier jobs are read-only in the studio")
     if speaker not in {c["speaker"] for c in chunks}:
         raise HTTPException(status_code=404, detail="no speaker with this number")
     with _lock:  # held throughout, so no step can start meanwhile
@@ -861,12 +848,21 @@ def set_speaker_gender(run_id: str, speaker: int, body: dict = Body(default={}))
         entry = data.setdefault("genders", {}).setdefault(str(speaker), {"confidence": None, "seconds": 0})
         entry.update(gender=gender_value, manual=True)
         path.write_text(json.dumps(data, indent=2))
-    fields = {"speakers": _speakers(chunks, gender.load_details(jdir))}
+    fields = {"speakers": _speakers(run_id, chunks)}
     if info.get("target_language"):
         kept = {k: v for k, v in (info.get("voices") or {}).items() if k != str(speaker)}  # re-suggested
         fields["voices"] = _voices(jdir, {**info, "voices": kept}, chunks)
     _set(run_id, **fields)
     return runs[run_id]
+
+
+@router.get("/runs/{run_id}/speakers/{speaker}/face")
+def speaker_face(run_id: str, speaker: int):
+    """A speaker's face, a small square JPEG (portraits.py); 404 if they have none."""
+    path = portraits.path(_run_dir(run_id), speaker)
+    if path is None:
+        raise HTTPException(status_code=404, detail="no face for this speaker")
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "max-age=31536000, immutable"})
 
 
 @router.post("/runs/{run_id}/dub")
@@ -877,8 +873,6 @@ def dub_run(run_id: str, body: dict = Body(default={})):
     again (other voices): TTS is redone for segments whose voice or style changed, or that failed, then the
     dub is redone. POST /refit redoes only the fit."""
     jdir, info, chunks = _load(run_id)
-    if info.get("legacy"):
-        raise HTTPException(status_code=403, detail="earlier jobs are read-only in the studio")
     if info["stage"] not in ("translated", "dubbed"):
         raise HTTPException(status_code=409, detail="translate the run first")
     voices = {}
@@ -906,8 +900,6 @@ def dub_run(run_id: str, body: dict = Body(default={})):
 def refit_run(run_id: str):
     """Redo only the fit and mix of a dubbed run from its stored TTS clips. No API requests."""
     jdir, info, chunks = _load(run_id)
-    if info.get("legacy"):
-        raise HTTPException(status_code=403, detail="earlier jobs are read-only in the studio")
     if info["stage"] != "dubbed":
         raise HTTPException(status_code=409, detail="dub the run first")
     if not _claim(run_id, "dubbing"):
@@ -922,8 +914,6 @@ def lipsync_run(run_id: str):
     with LatentSync, keep only parts that pass a SyncNet check, paste them back -> lipsynced.mp4. Progress is in
     the record's `lipsync_progress`. Redoes any earlier lip-sync of the run."""
     jdir, info, chunks = _load(run_id)
-    if info.get("legacy"):
-        raise HTTPException(status_code=403, detail="earlier jobs are read-only in the studio")
     if info["stage"] != "dubbed" or not (jdir / "dubbed.mp4").exists():
         raise HTTPException(status_code=409, detail="dub the run first")
     if not _claim(run_id, "lipsync_queued"):
@@ -935,13 +925,10 @@ def lipsync_run(run_id: str):
 
 @router.delete("/runs/{run_id}")
 def delete_run(run_id: str):
-    """Delete a studio run: its folder in storage/ and its in-memory record. Legacy jobs can't be
-    deleted here (403), nor can a run while a step is running (409)."""
+    """Delete a studio run: its folder in storage/ and its in-memory record. Not while a step is running (409)."""
     jdir = _run_dir(run_id)
     if not jdir.is_dir() and run_id not in runs:
         raise HTTPException(status_code=404, detail="no run with this id")
-    if (jdir / "meta.json").exists() and not (jdir / "run.json").exists():
-        raise HTTPException(status_code=403, detail="earlier jobs can't be deleted from the studio")
     # "deleting" is a running status, so no step can start while the folder is removed
     if not _claim(run_id, "deleting"):
         raise HTTPException(status_code=409, detail="a step is already running for this run")
@@ -996,14 +983,17 @@ def _diarize_step(run_id: str, jdir: Path, upload_path: Path, info: dict):
 def _faces_step(run_id: str, jdir: Path, video_path: Path, turns):
     """Faces and Light-ASD on the original video (lipsync/faces.py, the lip-sync's GPU slot, still status
     "diarizing") -> faces.json, reused by the lip-sync pre-pass; its diarization fixes are recorded, and
-    applied if diarization.ASD_APPLY. If it fails, the audio-only turns stay."""
+    applied if diarization.ASD_APPLY, then each speaker's face is cropped (portraits.py). If it fails, the
+    audio-only turns stay and no speaker has a face."""
     with _lipsync_slot:
         try:
             _lipsync_proc(run_id, jdir, "faces", video_path.name, log="faces.log")
         except Exception as exc:
             (jdir / "faces.json").unlink(missing_ok=True)
             return diarization.apply_faces(jdir, turns, error=str(exc))
-    return diarization.apply_faces(jdir, turns)
+    turns = diarization.apply_faces(jdir, turns)
+    portraits.build(jdir, video_path, _cfg["ffmpeg_bin"])  # the final speakers' faces, for the UI
+    return turns
 
 
 def _asr_step(run_id: str, jdir: Path, info: dict, target: str | None, redo: bool = False, language: str | None = None):
@@ -1031,8 +1021,8 @@ def _asr_step(run_id: str, jdir: Path, info: dict, target: str | None, redo: boo
             c.pop("error")
     _set(run_id, segments=_segments(chunks), asr_done=_asr_done(chunks), asr_total=len(chunks), asr_note=None)
 
-    def report():  # called after every chunk
-        _set(run_id, segments=_segments(chunks), asr_done=_asr_done(chunks))
+    def report():  # called after every chunk; the rows only change once the pieces are merged
+        _set(run_id, asr_done=_asr_done(chunks))
 
     start = time.perf_counter()
     # one attempt per segment; the failed ones get one more, cuts.ASR_RETRY_DELAY_S after they failed
@@ -1055,14 +1045,29 @@ def _asr_step(run_id: str, jdir: Path, info: dict, target: str | None, redo: boo
     merges, cut_stats = cuts.check_cuts(
         jdir, chunks, info["language"], target or info.get("target_language") or cuts.DEFAULT_TARGET
     )
-    info["cut_check"] = {k: v for k, v in cut_stats.items() if k != "dropped"}
     joins = {chunks[i]["id"] for i in merges}
-    chunks = asr.merge_chunks(chunks, joins=joins) if before is None else _merge_again(before, chunks, joins)
-    _set(run_id, segments=_segments(chunks), asr_note="Punctuating")
-    try:  # the merged chunks; then each segment gets its part of the punctuated text
-        asr.punctuate_chunks(jdir, chunks, info["language"])
-    except Exception:  # no OpenRouter key or a failed request: the transcripts stay as they are
-        pass
+    # then a segment still too short joins a near neighbour, with a comma (Gemma picks the side when both are near)
+    _set(run_id, asr_note="Gemma is joining segments that are too short")
+    shorts, short_stats = cuts.short_joins(jdir, chunks, joins, info["language"])
+    info["cut_check"] = {
+        **{k: v for k, v in cut_stats.items() if k != "dropped"},
+        "short_joins": len(shorts), "short_check": short_stats,
+    }
+    joins |= shorts
+    chunks = (
+        asr.merge_chunks(chunks, joins=joins, commas=shorts) if before is None
+        else _merge_again(before, chunks, joins, shorts)
+    )
+    _set(run_id, segments=_segments(chunks), asr_note="Cleaning up the transcript")
+    texts = {c["id"]: c.get("text") for c in chunks}
+    try:  # the merged chunks; then each segment gets its part of the cleaned text
+        info["punctuation"] = asr.punctuate_chunks(jdir, chunks, info["language"], info.get("name") or "")
+    except Exception as exc:  # no OpenRouter key or a failed request: the transcripts stay as they are
+        info["punctuation"] = {"error": str(exc)}
+    for c in chunks:  # a chunk of an earlier pass, already translated, whose text changed (as in _merge_again)
+        if c.get("text") != texts[c["id"]] and c.get("translation") is not None:
+            for unit in [c, *c.get("sub_chunks", [])]:
+                unit["retranslate"] = unit["refresh"] = True
     for c in chunks:
         _split_punctuated(c)
     (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
@@ -1183,6 +1188,7 @@ def _dub_step(run_id: str, jdir: Path, info: dict, chunks: list[dict], voices: d
     for c in chunks:  # the whole dub is redone from speech that matches each segment's text
         if not c.get("retranslate"):
             _clear_all(c, "refresh")
+        c.pop("moved_from", None)  # the lip-sync is dropped with the old dub
     info["voices"] = stats["voices"]
     info["tts_style"] = style
     info["tts_failed"] = stats["failed"]
@@ -1329,13 +1335,15 @@ def _refresh_step(run_id: str, jdir: Path, info: dict, chunks: list[dict], seg_i
                 _lipsync_proc(run_id, jdir, "prepass")
                 step("lipsyncing")
                 t0, t1 = fit["span"]
+                spk = sorted({*fit["speakers"], *c.get("moved_from", [])})  # a moved segment's old clips go too
                 _lipsync_proc(
-                    run_id, jdir, "worker", "--update", f"{t0},{t1}", "--speakers", ",".join(map(str, fit["speakers"]))
+                    run_id, jdir, "worker", "--update", f"{t0},{t1}", "--speakers", ",".join(map(str, spk))
                 )
             info["lipsync"] = _lipsync_info(jdir)
             info["refreshes"] += 1
 
     _clear_all(c, "refresh")
+    c.pop("moved_from", None)
     (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
     info["timings"] = {**info.get("timings", {}), "refresh": round(time.perf_counter() - start, 2)}
     _save_info(jdir, info)

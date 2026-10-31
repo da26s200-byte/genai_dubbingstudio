@@ -1,11 +1,10 @@
+import difflib
 import json
 import os
 import re
-import threading
 import time
 import unicodedata
 import wave
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -15,7 +14,6 @@ API_URL = "https://api.bodhan.ai/v1/audio/transcriptions"
 MODEL = "indic-transcribe"
 KEY_FILE = Path(__file__).resolve().parent.parent / "bodhan.txt"
 
-WORKERS = 1  # concurrent API requests; the API rate-limits (429) at 4
 RETRIES = 5  # extra attempts on 429 / 5xx / network errors
 BACKOFF = 5  # seconds before the first retry, doubled each attempt
 MAX_WAIT = 60  # cap on a single retry wait
@@ -25,41 +23,43 @@ TIMEOUT = 60  # seconds per request
 MERGE_MAX_GAP = 0.8  # seconds: same-speaker chunks closer than this are rejoined after ASR
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 PUNCT_MODEL = "google/gemini-3.5-flash-lite"
-PUNCT_WINDOW = 25  # chunks per punctuation request
-PUNCT_TIMEOUT = 120
-PUNCT_MAX_TOKENS = 8000
+PUNCT_WINDOW = 25  # chunks per transcript-cleanup request ...
+PUNCT_CONTEXT = 2  # ... plus this many read-only neighbours on each side
+PUNCT_TIMEOUT = 180
+PUNCT_MAX_TOKENS = 16000  # reasoning tokens count toward this too
+PUNCT_MAX_NEW = 0.3  # at most this share of a chunk's words may be new (misheard-word fixes), at least PUNCT_MIN_NEW
+PUNCT_MIN_NEW = 3
 
-PUNCT_PROMPT = """You punctuate and lightly clean raw speech-to-text transcripts in {language}.
-Each item is one speaker's continuous turn (which may contain multiple sentences).
+PUNCT_PROMPT = """You clean raw speech-to-text transcripts in {language} before they are translated and dubbed.
+The video is titled: {title}
 
-Rules:
-- Add natural sentence-ending punctuation (e.g. "।" for Hindi and Indic scripts that use danda, "." for English/Latin, "۔" for Urdu, plus "?" and "!") and clause punctuation (",") where the speaker naturally pauses or ends a sentence.
-- For English or Latin words, use proper capitalization and fix broken contractions from speech recognition (e.g. "didn t" -> "didn't", "we ll" -> "we'll", "let s" -> "let's", "that s" -> "that's").
-- Remove spoken disfluencies that hurt dubbing:
-  1. Hesitation sounds ("uh", "um", "er", "ah", "hmm").
-  2. Immediate stutters and accidental word or false-start repetitions (e.g. "what what do I mean" -> "what do I mean", "one uh one uh one one scale" -> "one scale", "why why is why am I" -> "why am I", "in both both of these" -> "in both of these", "it will capture it will learn" -> "it will learn").
-  3. Discourse filler crutches and tag questions used as verbal tics — especially "right", "okay", "you know", "so basically" tacked onto the end or middle of clauses or sentences (e.g. "gives you Z1 to Z2 right" -> "gives you Z1 to Z2", "one more such block right" -> "one more such block.", "another set of parameters right" -> "another set of parameters."). Lecturers often say "right" after almost every sentence; DELETE every such filler/tag "right" completely (do NOT keep it as ", right?"). Keep "right" ONLY when it is a core noun/adjective/adverb of the sentence (e.g. "on the right side", "the right answer").
-- Consecutive items with the same "speaker" are parts of one continuous turn, split at short pauses. If a sentence runs on into the next item from the same speaker, do NOT put a sentence-ending mark at the end of the first item; let it flow into the next item. Still add clause punctuation inside each item.
-- NEVER paraphrase, translate, reorder, or change any substantive words, technical terms, symbols, or script.
-- Return every input item with its id and cleaned, punctuated text.
-Reply with JSON only: {{"items": [{{"id": <id>, "text": "<punctuated text>"}}]}}."""
+You get a JSON list of segments in time order with: id, speaker, text and editable. Segments with
+editable=false are context only: never return them. Consecutive segments with the same speaker are parts of one
+continuous turn, split at short pauses.
 
-PUNCT_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "items": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {"id": {"type": "integer"}, "text": {"type": "string"}},
-                "required": ["id", "text"],
-                "additionalProperties": False,
-            },
-        }
-    },
-    "required": ["items"],
-    "additionalProperties": False,
-}
+For every editable segment:
+1. Misheard words: fix only words the recognizer clearly misheard: a word or phrase that sounds like what was
+   said but makes no sense here (e.g. "great end descent" -> "gradient descent", "refine your gas" -> "refine
+   your guess"), a misspelled or wrongly split/joined word, a technical term, name or number written wrongly, or
+   a word in the wrong script. Use the title and the neighbouring segments to tell what was meant. When unsure,
+   leave the word alone.
+2. Punctuation: add natural sentence-ending punctuation (e.g. "।" for Hindi and Indic scripts that use danda,
+   "." for English/Latin, "۔" for Urdu, plus "?" and "!") and clause punctuation (",") where the speaker
+   naturally pauses or ends a sentence. Fix broken contractions (e.g. "didn t" -> "didn't", "that s" ->
+   "that's"). If a sentence runs on into the next segment of the same speaker, do NOT end the first one with a
+   sentence-ending mark.
+3. Disfluencies that hurt dubbing: remove hesitation sounds ("uh", "um", "er", "ah", "hmm"), immediate stutters
+   and false starts (e.g. "what what do I mean" -> "what do I mean", "why why is why am I" -> "why am I", "it will
+   capture it will learn" -> "it will learn"), and filler tics ("right", "okay", "you know", "so basically") tacked
+   onto clauses; lecturers often say "right" after almost every sentence: delete it, unless it is a real word of
+   the sentence ("on the right side", "the right answer").
+
+Keep numbers and symbols as the speaker said them, in words ("ninety nine percent", "zero and one"): never turn
+them into digits or symbols ("99%", "0 and 1"), since the text is read aloud.
+Do NOT paraphrase, reorder, translate, shorten, or fix the speaker's own grammar or style: spoken language is
+fine as it is.
+Return every editable segment with its id and full cleaned text.
+Reply with JSON only: {{"items": [{{"id": <id>, "text": "<cleaned text>"}}]}}."""
 
 # Languages accepted by the Bodhan speech-to-text API
 LANGUAGES = {
@@ -159,46 +159,15 @@ def api_key(service: str) -> str:
     return key
 
 
-def transcribe_chunks(jdir: Path, chunks: list[dict], language: str, progress=None) -> int:
-    """Fill chunk["text"] via the Bodhan API for every chunk without text, or whose last attempt failed; chunks
-    already transcribed are kept, so a retry only sends the rest. Returns the number of failed chunks.
-    `progress()` is called after each chunk, so the caller can publish results as they arrive. chunks.json
-    is written even when a fatal error stops the run, so a retry keeps what arrived."""
-    key = api_key("asr")
-    todo = [c for c in chunks if c.get("text") is None or c.get("error")]
-    paths = _cut_chunks(jdir, todo)
-    lock = threading.Lock()  # chunks are changed and reported one at a time, even with several workers
-
-    def work(item):
-        chunk, path = item
-        error = None
-        try:
-            text = _transcribe_one(path, language, key)
-        except FatalASRError:
-            raise
-        except Exception as exc:
-            text, error = None, str(exc)
-        with lock:
-            chunk["text"] = text
-            chunk.pop("error", None)
-            if error:
-                chunk["error"] = error
-            if progress:
-                progress()
-
-    try:
-        with ThreadPoolExecutor(WORKERS) as pool:
-            list(pool.map(work, zip(todo, paths)))
-    finally:
-        (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
-    return sum(1 for c in chunks if c.get("error"))
-
-
-def merge_chunks(chunks: list[dict], max_gap: float = MERGE_MAX_GAP, joins: set[int] | None = None) -> list[dict]:
+def merge_chunks(
+    chunks: list[dict], max_gap: float = MERGE_MAX_GAP, joins: set[int] | None = None, commas: set[int] | None = None
+) -> list[dict]:
     """Rejoin consecutive same-speaker chunks less than `max_gap` seconds apart (the mini-pause cuts made to keep
     each ASR request short), or, given `joins` (ids of the chunks whose cut to the next is joined; cuts.check_cuts),
     exactly across those cuts. Returns new chunks with ids 0..M-1; each keeps its parts, as they are, in
-    "sub_chunks". The merged text is made of the parts' texts; it counts as punctuated only if all of them are."""
+    "sub_chunks". The merged text is made of the parts' texts, with a comma after a part in `commas` (unless its
+    text already ends in a mark); it counts as punctuated only if all of them are."""
+    commas = commas or set()
     groups: list[list[dict]] = []
     for c in chunks:
         prev = groups[-1][-1] if groups else None
@@ -211,7 +180,11 @@ def merge_chunks(chunks: list[dict], max_gap: float = MERGE_MAX_GAP, joins: set[
 
     merged = []
     for new_id, g in enumerate(groups):
-        texts = [x["text"].strip() for x in g if x.get("text") and x["text"].strip()]
+        parts = [x for x in g if x.get("text") and x["text"].strip()]
+        texts = [x["text"].strip() for x in parts]
+        for k, x in enumerate(parts[:-1]):
+            if x["id"] in commas and unicodedata.category(texts[k][-1])[0] in "LMN":
+                texts[k] += ","
         errors = [x["error"] for x in g if x.get("error")]
         chunk = {
             "id": new_id,
@@ -235,70 +208,86 @@ class PunctWindowError(RuntimeError):
     """The reply was unusable in a way a smaller window may fix (too large, truncated, not JSON)."""
 
 
-def punctuate_chunks(jdir: Path, chunks: list[dict], language: str, progress=None) -> dict:
-    """Restore punctuation in each chunk's text via OpenRouter, PUNCT_WINDOW chunks per request, without changing
-    any word. The text before is kept in chunk["text_raw"]; chunks done are marked "punctuated", so a retry only
-    sends the rest. A chunk the model fails on keeps its unpunctuated text. `progress()` is called after each
+def punctuate_chunks(jdir: Path, chunks: list[dict], language: str, title: str = "", progress=None) -> dict:
+    """Clean each chunk's text via OpenRouter (PUNCT_MODEL): punctuation, capitalization, misheard words, fillers
+    and stutters; PUNCT_WINDOW chunks per request with PUNCT_CONTEXT read-only neighbours each side, the video's
+    `title` as the topic. The text before is kept in chunk["text_raw"]; a reply that changes too much (_light_edit)
+    is dropped. Chunks done are marked "punctuated", so a retry only sends the rest; chunks the user edited
+    (text_edited) are left alone. A chunk the model fails on keeps its text. `progress()` is called after each
     window. chunks.json is written at the end. Raises RuntimeError if there is no OpenRouter key."""
     key = os.environ.get("OPENROUTER_API_KEY", "").strip() or api_key("openrouter")
-    todo = [c for c in chunks if c.get("text") and not c.get("punctuated")]
-    stats = {"requests": 0, "attempts": 0, "failed": 0, "raw_dir": jdir / "punctuate_raw"}
-    system = PUNCT_PROMPT.format(language=LANGUAGES.get(language, language))
+    order = [c for c in chunks if c.get("text")]
+    todo = [c for c in order if not c.get("punctuated") and not c.get("text_edited")]
+    stats = {"model": PUNCT_MODEL, "requests": 0, "attempts": 0, "changed": 0, "dropped": 0, "failed": 0, "raw_dir": jdir / "punctuate_raw"}
+    ctx = {
+        "system": PUNCT_PROMPT.format(language=LANGUAGES.get(language, language), title=title or "(unknown)"),
+        "key": key,
+        "order": order,
+        "pos": {c["id"]: i for i, c in enumerate(order)},
+    }
     stats["raw_dir"].mkdir(exist_ok=True)
     try:
         for i in range(0, len(todo), PUNCT_WINDOW):
-            _punctuate_window(todo[i : i + PUNCT_WINDOW], system, key, stats)
+            _punctuate_window(todo[i : i + PUNCT_WINDOW], ctx, stats)
             if progress:
                 progress()
     finally:
         (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
-    return stats
+    return {k: v for k, v in stats.items() if k != "raw_dir"}
 
 
-def _punctuate_window(window, system, key, stats):
-    """Punctuate one window in a request; on PunctWindowError split it in half and retry each half."""
-    items = [{"id": c["id"], "speaker": c["speaker"], "text": c["text"]} for c in window]
+def _punctuate_window(window, ctx, stats):
+    """Clean one window in a request; on PunctWindowError split it in half and retry each half."""
+    order, pos = ctx["order"], ctx["pos"]
+    first, last = pos[window[0]["id"]], pos[window[-1]["id"]]
+    editable = {c["id"] for c in window}
+    items = [
+        {"id": c["id"], "speaker": c["speaker"], "text": c["text"], "editable": c["id"] in editable}
+        for c in order[max(first - PUNCT_CONTEXT, 0) : last + PUNCT_CONTEXT + 1]
+    ]
+    messages = [
+        {"role": "system", "content": ctx["system"]},
+        {"role": "user", "content": json.dumps(items, ensure_ascii=False, indent=1)},
+    ]
     try:
-        content = _punct_request(
-            [{"role": "system", "content": system}, {"role": "user", "content": json.dumps(items, ensure_ascii=False, indent=1)}],
-            key,
-            stats,
-        )
-        out = _punct_parse(content)
+        out = _punct_parse(_punct_request(messages, ctx["key"], stats))
     except PunctWindowError:
         if len(window) > 1:
             mid = len(window) // 2
-            _punctuate_window(window[:mid], system, key, stats)
-            _punctuate_window(window[mid:], system, key, stats)
+            _punctuate_window(window[:mid], ctx, stats)
+            _punctuate_window(window[mid:], ctx, stats)
         else:
             stats["failed"] += 1
         return
-    except Exception:  # retries exhausted, or an error splitting won't fix: keep the unpunctuated text
+    except Exception:  # retries exhausted, or an error splitting won't fix: the texts stay as they are
         stats["failed"] += len(window)
         return
     for c in window:
         text = " ".join(str(out.get(c["id"]) or "").split())
-        if text and _same_words(c["text"], text):
-            c.setdefault("text_raw", c["text"])
-            c["text"] = text
-            c["punctuated"] = True
-        else:
+        if not text:
             stats["failed"] += 1
+        elif not _light_edit(c["text"], text):
+            stats["dropped"] += 1
+        else:
+            if text != c["text"]:
+                c.setdefault("text_raw", c["text"])
+                c["text"] = text
+                stats["changed"] += 1
+            c["punctuated"] = True
 
 
-def _same_words(a: str, b: str) -> bool:
-    """Whether `b` is a valid punctuated and disfluency-cleaned version of `a` (same words, minus fillers/stutters)."""
+def _light_edit(a: str, b: str) -> bool:
+    """Whether `b` is a cleaned version of `a`, not a rewrite: case and punctuation don't count, words may be
+    dropped (fillers, stutters) but not most of them, and only a few may be new (misheard-word fixes)."""
     def words(s):
         cleaned = "".join(ch.lower() if ch.isalnum() or unicodedata.category(ch).startswith("M") else " " for ch in s)
         return cleaned.split()
 
     wa, wb = words(a), words(b)
-    if not wb or len(wb) > len(wa) + 2:
+    if not wb or (len(wa) > 6 and len(wb) < len(wa) * 0.5):
         return False
-    if len(wa) > 6 and len(wb) < len(wa) * 0.5:
-        return False
-    aset = set(wa)
-    return sum(1 for w in wb if w in aset) >= len(wb) * 0.85
+    same = sum(m.size for m in difflib.SequenceMatcher(None, wa, wb, autojunk=False).get_matching_blocks())
+    return len(wb) - same <= max(PUNCT_MIN_NEW, PUNCT_MAX_NEW * len(wa))
 
 
 def _punct_parse(content: str) -> dict[int, str]:
@@ -338,14 +327,14 @@ def _punct_save_raw(stats, payload, res=None, error=None):
 
 
 def _punct_request(messages, key, stats) -> str:
-    """POST one punctuation request. Returns the reply's text."""
+    """POST one transcript-cleanup request. Returns the reply's text."""
     error = "unknown error"
     payload = {
         "model": PUNCT_MODEL,
         "messages": messages,
         "temperature": 0.1,
         "max_tokens": PUNCT_MAX_TOKENS,
-        "response_format": {"type": "json_schema", "json_schema": {"name": "punctuation", "strict": True, "schema": PUNCT_SCHEMA}},
+        "response_format": {"type": "json_object"},  # plain JSON mode, as cuts._openrouter
     }
     for attempt in range(RETRIES + 1):
         wait = min(BACKOFF * 2**attempt, MAX_WAIT)

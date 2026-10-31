@@ -62,6 +62,51 @@ VOICES = {
     "ur": (["Saba"], ["Zaid"]),
 }
 
+# The voices offered for each target language, best first: (female, male), as ranked in voices.md (by ear for Hindi:
+# Suhani and Amit, then Gujarati, Urdu, Punjabi, Maithili, Dogri, Sindhi; Kavya is left out). Assamese, Bengali and
+# Odia voices stand in for each other, as do the Dravidian ones; the Hindi ranks are everyone's fallback. Past these,
+# every other voice of the gender follows in REST_ORDER
+PREFERENCE = {
+    "hi": (["Suhani", "Dhara", "Saba", "Vaidehi", "Preeti"], ["Amit", "Parth", "Manpreet", "Sham", "Rano"]),
+    "en": (["Suhani", "Dhara", "Saba", "Vaidehi", "Preeti"], ["Amit", "Parth", "Manpreet", "Sham", "Rano"]),
+    "gu": (["Suhani", "Dhara", "Saba", "Vaidehi", "Preeti"], ["Amit", "Parth", "Manpreet", "Sham", "Rano"]),
+    "ur": (["Saba", "Suhani", "Dhara", "Vaidehi", "Preeti"], ["Zaid", "Amit", "Parth", "Manpreet", "Sham"]),
+    "pa": (["Kaur", "Suhani", "Dhara", "Saba", "Vaidehi"], ["Manpreet", "Amit", "Parth", "Sham", "Rano"]),
+    "mai": (["Vaidehi", "Suhani", "Dhara", "Saba", "Preeti"], ["Madhukar", "Amit", "Parth", "Manpreet", "Sham"]),
+    "doi": (["Preeti", "Suhani", "Dhara", "Saba", "Vaidehi"], ["Sham", "Amit", "Parth", "Manpreet", "Rano"]),
+    "sd": (["Moomal", "Saba", "Suhani", "Dhara", "Vaidehi"], ["Rano", "Amit", "Parth", "Manpreet", "Sham"]),
+    "ks": (["Zoon", "Saba", "Suhani", "Dhara", "Vaidehi"], ["Ishfaq", "Manpreet", "Amit", "Parth", "Rano"]),
+    "mr": (["Anagha", "Suhani", "Dhara", "Saba", "Vaidehi"], ["Chinmay", "Amit", "Parth", "Manpreet", "Sham"]),
+    "kok": (["Anjali", "Anagha", "Suhani", "Dhara", "Saba"], ["Sandeep", "Chinmay", "Amit", "Parth", "Manpreet"]),
+    "ne": (["Srijana", "Vaidehi", "Suhani", "Dhara", "Saba"], ["Sagar", "Madhukar", "Amit", "Parth", "Manpreet"]),
+    "sa": (["Bharati", "Suhani", "Dhara", "Saba", "Vaidehi"], ["Aryaman", "Amit", "Parth", "Manpreet", "Sham"]),
+    "as": (["Prastuti", "Ishita", "Itishree", "Suhani", "Dhara"], ["Ankur", "Sourav", "Akash", "Amit", "Parth"]),
+    "bn": (["Ishita", "Prastuti", "Itishree", "Suhani", "Dhara"], ["Sourav", "Ankur", "Akash", "Amit", "Parth"]),
+    "or": (["Itishree", "Ishita", "Prastuti", "Suhani", "Dhara"], ["Akash", "Sourav", "Ankur", "Amit", "Parth"]),
+    "mni": (["Thoibi", "Prastuti", "Ishita", "Itishree", "Suhani"], ["Chaoba", "Ankur", "Sourav", "Akash", "Amit"]),
+    "brx": (["Gwrbw", "Prastuti", "Ishita", "Itishree", "Suhani"], ["Sansuma", "Ankur", "Sourav", "Akash", "Amit"]),
+    "sat": (["Phulmani", "Itishree", "Ishita", "Prastuti", "Suhani"], ["Sibu", "Akash", "Sourav", "Ankur", "Amit"]),
+    "ta": (["Anitha", "Lakshmi", "Sravani", "Deepika", "Suhani"], ["Arun", "Kiran", "Vamsi", "Adarsh", "Amit"]),
+    "ml": (["Lakshmi", "Anitha", "Deepika", "Sravani", "Suhani"], ["Kiran", "Arun", "Adarsh", "Vamsi", "Amit"]),
+    "te": (["Sravani", "Deepika", "Anitha", "Lakshmi", "Suhani"], ["Vamsi", "Adarsh", "Arun", "Kiran", "Amit"]),
+    "kn": (["Deepika", "Sravani", "Lakshmi", "Anitha", "Suhani"], ["Adarsh", "Vamsi", "Kiran", "Arun", "Amit"]),
+}
+
+# The order of the voices past a language's PREFERENCE: the Hindi ranks, the other north and west Indo-Aryan voices,
+# then the east, north-east and Dravidian ones; Kavya (bad on Hindi) last
+REST_ORDER = [
+    "Suhani", "Dhara", "Saba", "Vaidehi", "Preeti", "Amit", "Parth", "Manpreet", "Sham", "Rano",
+    "Zaid", "Kaur", "Madhukar", "Moomal", "Zoon", "Ishfaq", "Anagha", "Chinmay", "Anjali", "Sandeep",
+    "Srijana", "Sagar", "Bharati", "Aryaman",
+    "Ishita", "Sourav", "Prastuti", "Ankur", "Itishree", "Akash",
+    "Thoibi", "Chaoba", "Gwrbw", "Sansuma", "Phulmani", "Sibu",
+    "Anitha", "Arun", "Lakshmi", "Kiran", "Sravani", "Vamsi", "Deepika", "Adarsh",
+    "Kavya",
+]
+# Voices offered per gender for a target language (the best of `preferred`): more for the main languages
+MAIN_LANGS = {"hi", "ta", "te", "ml", "bn", "mr"}
+SHOWN_MAIN = 8
+SHOWN = 4
 
 # Speaking styles the API accepts in `instructions` (console.bodhan.ai/api-docs); none sent = neutral reading
 STYLES = [
@@ -89,36 +134,61 @@ class FatalTTSError(RuntimeError):
 ALL_VOICES = [v for f, m in VOICES.values() for v in f + m]
 
 
+def preferred(lang) -> tuple[list[str], list[str]]:
+    """(female, male): the voices offered for target `lang`, best first (its PREFERENCE, then REST_ORDER), the
+    first SHOWN_MAIN of each gender for MAIN_LANGS and SHOWN for the others."""
+    top = PREFERENCE.get(lang) or PREFERENCE[FALLBACK_LANG]
+    n = SHOWN_MAIN if lang in MAIN_LANGS else SHOWN
+    out = []
+    for k, ranked in enumerate(top):
+        voices = {v for pair in VOICES.values() for v in pair[k]}
+        out.append((ranked + [v for v in REST_ORDER if v in voices and v not in ranked])[:n])
+    return out[0], out[1]
+
+
 def options() -> dict:
-    """Voices per language, for the UI."""
+    """Voices per language, for the UI: each target language's preferred voices, and every voice by the language
+    it was recorded in."""
     return {
+        "preferred": {lang: dict(zip(("female", "male"), preferred(lang))) for lang in PREFERENCE},
         "voices": {lang: {"female": f, "male": m} for lang, (f, m) in VOICES.items()},
         "fallback_lang": FALLBACK_LANG,
         "styles": STYLES,
     }
 
 
+def by_talk_time(chunks) -> list:
+    """The speakers of `chunks`, the one who speaks longest first (ties by speaker number): the order voices are
+    handed out in, so the main speakers get the best ones. A merged chunk counts its parts' speech, not the pauses
+    between them."""
+    talk: dict = {}
+    for c in chunks:
+        for part in c.get("sub_chunks") or [c]:
+            talk[c["speaker"]] = talk.get(c["speaker"], 0.0) + part["end"] - part["start"]
+    return sorted(talk, key=lambda s: (-talk[s], s))
+
+
 def assign_voices(speakers, lang, chosen=None, genders=None):
-    """A voice per speaker. Speakers in `chosen` ({speaker: voice}) keep that voice. Speakers of known gender
-    in `genders` ({speaker: "female" | "male"}) get distinct unused voices of that gender: the target
-    language's first, then other languages'; they're reused only once all of that gender are taken. The others
-    get distinct voices not already taken: the target language's voices first (female, male, alternating),
-    then every other voice in table order."""
+    """A voice per speaker, handed out in the order of `speakers` (by_talk_time: the longest speaker first). Speakers in `chosen` ({speaker: voice}) keep that voice. Speakers of known gender
+    in `genders` ({speaker: "female" | "male"}) get the best unused voice of that gender in `preferred(lang)`
+    (reused in that order once all of them are taken). The others get the best unused voices,
+    female and male alternating."""
     chosen = {s: v for s, v in (chosen or {}).items() if s in speakers and v}
     genders = genders or {}
-    female, male = VOICES.get(lang) or VOICES[FALLBACK_LANG]
+    female, male = preferred(lang)
     out, taken = dict(chosen), set(chosen.values())
+    reused = {"female": 0, "male": 0}
     for s in speakers:
         g = genders.get(s)
         if s in chosen or g not in ("female", "male"):
             continue
-        own = female if g == "female" else male
-        k = 0 if g == "female" else 1
-        pool = own + [v for pair in VOICES.values() for v in pair[k] if v not in own]
-        out[s] = next((v for v in pool if v not in taken), pool[len(taken & set(pool)) % len(pool)])
+        pool = female if g == "female" else male
+        out[s] = next((v for v in pool if v not in taken), None)
+        if out[s] is None:
+            out[s] = pool[reused[g] % len(pool)]
+            reused[g] += 1
         taken.add(out[s])
     pool = [v for pair in zip_longest(female, male) for v in pair if v]
-    pool += [v for v in ALL_VOICES if v not in pool]
     free = [v for v in pool if v not in taken] or pool
     i = 0
     for s in speakers:
@@ -160,7 +230,7 @@ def synthesize_chunks(
     out_dir = jdir / "tts"
     out_dir.mkdir(exist_ok=True)
 
-    voices = assign_voices(sorted({c["speaker"] for c in chunks}), lang, voices, gender.load(jdir))
+    voices = assign_voices(by_talk_time(chunks), lang, voices, gender.load(jdir))
     instructions = json.dumps({"lang": lang, **({"style": style} if style else {})})
 
     for c in chunks:

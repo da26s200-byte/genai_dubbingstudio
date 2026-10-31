@@ -2,8 +2,10 @@
 of at least SPLIT_PAUSE_S (and, past the ASR's limit, as diarization._split does); each piece is transcribed with
 one ASR attempt (the caller tries failed pieces once more, ASR_RETRY_DELAY_S later); then Gemma (BOUNDARY_MODEL)
 reads the transcripts in order and judges every cut between two pieces of one speaker: kept, unless translating
-the two sides separately would hurt the translation. The pieces across the cuts it joins are merged into one
-chunk (asr.merge_chunks with `joins`), so the dub can pause wherever the speaker paused."""
+the two sides separately would hurt the translation. Then a segment still shorter than SHORT_CHARS is joined, with a
+comma, to a near neighbour by the same speaker; when both neighbours are near, Gemma picks the side it belongs
+with (short_joins). The pieces across the joined cuts are merged into one chunk (asr.merge_chunks with `joins`),
+so the dub can pause wherever the speaker paused."""
 
 import json
 import re
@@ -25,6 +27,8 @@ SPLIT_PAUSE_S = 0.5  # a silence at least this long inside a speaker's turn cuts
 MIN_PIECE_S = 0.2  # pieces of speech shorter than this between cuts are dropped (clicks, breaths)
 ASR_RETRY_DELAY_S = 180  # a piece whose ASR failed is tried once more, this long after it failed, once all are done
 DEFAULT_TARGET = "hi"  # the target language the cut check assumes for a run transcribed without one
+SHORT_CHARS = 100  # after the cut check, a segment with fewer characters than this is joined (with a comma) ...
+SHORT_GAP_S = 1.5  # ... to a same-speaker neighbour at most this far away; Gemma picks which when both are (short_joins)
 
 BOUNDARY_MODEL = "google/gemma-4-26b-a4b-it"  # Gemma 4 MoE (26B, 4B active)
 BOUNDARY_WINDOW = 40  # pieces per request ...
@@ -84,6 +88,21 @@ Give the reason first, naming the word or phrase that would be stranded or moved
 Reply with JSON only: {{"cuts": [{{"after": <id>, "reason": "<why>", "verdict": "keep" | "join"}}]}}."""
 
 JOIN_WORDS = 8  # words from each side of a cut shown in "joined"
+
+SHORT_PROMPT = """You prepare a speech transcript in {source} for dubbing. Each segment is dubbed on its own, and \
+the segments listed in "segments" are too short for that (fewer than {short} characters), so each will be joined \
+to the segment just before it or the one just after it ("previous": the end of the segment before it; "next": the \
+start of the segment after it; each with the pause between). The transcripts have no punctuation yet.
+
+For each segment, choose the side it belongs with by meaning: the side whose sentence or thought it completes \
+or continues. A segment that finishes a thought ("as we saw last time", "in this case", a trailing object or \
+phrase) joins "previous"; one that opens a thought ("so in this class", "now", "the next thing is", or a clause \
+that leads into the next sentence, like "while doing it" or "when we do that") joins "next". Only when neither \
+side fits better, choose the shorter pause.
+
+Give the reason first, then the choice. Return every segment exactly once.
+Reply with JSON only, "id" copied from the segment: {{"segments": [{{"id": <id>, "reason": "<why>", "join": "previous" | \
+"next"}}]}}."""
 
 
 def split_pieces(jdir: Path, turns) -> list[dict]:
@@ -273,6 +292,85 @@ def check_cuts(jdir: Path, pieces: list[dict], language: str, target: str):
         stats["unjudged"] += len(todo) - len(judged)
     stats["merged_cuts"] = len(merges)
     return merges, stats
+
+
+def short_joins(jdir: Path, pieces: list[dict], joins: set[int], language: str) -> tuple[set[int], dict]:
+    """After the joins in `joins` (ids of the pieces whose cut to the next is joined; check_cuts), the cuts to join
+    as well so that no segment has fewer than SHORT_CHARS characters: such a segment is joined to a neighbour by
+    the same speaker at most SHORT_GAP_S away. With only one such neighbour, to that one; with two, BOUNDARY_MODEL
+    picks the side it belongs with by meaning (SHORT_PROMPT, one request per round for all of them; if it fails,
+    the nearer side). Repeated in rounds until no short segment can be joined. Segments without text are left as
+    they are. Sets piece["short_reason"] on the piece before each cut added (cleared everywhere else). Returns
+    ({ids of those pieces}, stats)."""
+    for p in pieces:
+        p.pop("short_reason", None)
+    added: set[int] = set()
+    stats = {"requests": 0, "reasoning_tokens": 0, "asked": 0, "failed": 0, "rounds": 0}
+    system = SHORT_PROMPT.format(source=asr.LANGUAGES.get(language, language), short=SHORT_CHARS)
+    raw_dir = jdir / "short_check_raw"
+    raw_dir.mkdir(exist_ok=True)
+    key = None
+    while True:
+        groups: list[list[dict]] = []
+        for p in pieces:
+            if groups and groups[-1][-1]["id"] in joins | added:
+                groups[-1].append(p)
+            else:
+                groups.append([p])
+        texts = [" ".join(_raw(p) for p in g).strip() for g in groups]
+        options = {}  # short segment k -> {"before" | "after": (id of the piece before the cut, gap)}
+        for k, g in enumerate(groups):
+            if not texts[k] or len(texts[k]) >= SHORT_CHARS:
+                continue
+            for side, j in (("before", k - 1), ("after", k + 1)):
+                if not 0 <= j < len(groups) or not texts[j] or groups[j][0]["speaker"] != g[0]["speaker"]:
+                    continue
+                a, b = (groups[j], g) if j < k else (g, groups[j])
+                gap = b[0]["start"] - a[-1]["end"]
+                if gap <= SHORT_GAP_S:
+                    options.setdefault(k, {})[side] = (a[-1]["id"], gap)
+        if not options:
+            return added, stats
+        stats["rounds"] += 1
+        choices = {}  # k -> (side, reason)
+        two = [k for k, o in options.items() if len(o) == 2]
+        if two:
+            stats["asked"] += len(two)
+            items = [
+                {
+                    "id": k,
+                    "text": texts[k],
+                    "previous": {"text": " ".join(texts[k - 1].split()[-JOIN_WORDS * 2 :]), "pause_s": round(options[k]["before"][1], 2)},
+                    "next": {"text": " ".join(texts[k + 1].split()[: JOIN_WORDS * 2]), "pause_s": round(options[k]["after"][1], 2)},
+                }
+                for k in two
+            ]
+            messages = [{"role": "system", "content": system}, {"role": "user", "content": json.dumps({"segments": items}, ensure_ascii=False, indent=1)}]
+            try:
+                key = key or review.api_key()
+                by_text = {texts[k]: k for k in two}
+                for m in _openrouter(messages, key, raw_dir, stats).get("segments") or []:
+                    k = m.get("id", m.get("segment")) if isinstance(m, dict) else None
+                    k = k if k in two else by_text.get(str(k).strip())  # it sometimes gives the text instead
+                    if k in two and m.get("join") in ("previous", "next"):
+                        choices[k] = ("before" if m["join"] == "previous" else "after", str(m.get("reason") or "").strip())
+            except Exception as exc:
+                stats["failed"] += 1
+                stats.setdefault("errors", []).append(str(exc))
+        for k, o in options.items():
+            n = len(texts[k])
+            if k in choices:
+                side, why = choices[k]
+                reason = f"short segment ({n} characters), joined to the {'previous' if side == 'before' else 'next'} one: {why}"
+            elif len(o) == 1:
+                side = next(iter(o))
+                reason = f"short segment ({n} characters), joined to its only neighbour within {SHORT_GAP_S} s"
+            else:  # the model didn't choose
+                side = min(o, key=lambda x: o[x][1])
+                reason = f"short segment ({n} characters), joined to its nearer neighbour ({o[side][1]:.1f} s)"
+            pid = o[side][0]
+            added.add(pid)
+            next(p for p in pieces if p["id"] == pid)["short_reason"] = reason
 
 
 def _openrouter(messages, key, raw_dir: Path, stats) -> dict:

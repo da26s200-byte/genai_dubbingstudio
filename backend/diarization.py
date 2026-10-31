@@ -1,5 +1,4 @@
 import json
-import os
 import subprocess
 import wave
 from pathlib import Path
@@ -14,7 +13,6 @@ FRAME_S = 0.02
 # Cleanup / chunking thresholds (seconds)
 MIN_SEG = 0.3  # drop diarization segments shorter than this
 INTERJECTION = 0.5  # shorter segment sandwiched by one other speaker counts as a pause
-LONG_PAUSE = 2.5  # same-speaker gap at least this long always ends a run (shorter gaps are billed as audio)
 PAD = 0.15  # padding added around each chunk for the ASR cut
 MAX_AUDIO = 15.0  # longest audio sent in one ASR request, padding included
 MAX_CHUNK = MAX_AUDIO - 2 * PAD  # runs longer than this are split; no chunk's speech span exceeds it
@@ -122,25 +120,6 @@ def apply_faces(jdir: Path, turns, error: str | None = None):
                 payload["gender_error"] = str(exc)
     path.write_text(json.dumps(payload, indent=2))
     return turns
-
-
-def make_chunks(jdir: Path, turns):
-    """Detect pauses over the whole file, build ASR chunks from cleaned turns, write pauses.json and chunks.json."""
-    env, duration = _load_envelope(jdir / "vocals_16k.wav")
-    pauses = find_pauses(env)
-
-    payload = {
-        "silence_db": SILENCE_DB,
-        "min_pause": MIN_PAUSE,
-        "count": len(pauses),
-        "total_seconds": round(sum(e - s for s, e in pauses), 3),
-        "pauses": [{"start": round(s, 3), "end": round(e, 3), "duration": round(e - s, 3)} for s, e in pauses],
-    }
-    (jdir / "pauses.json").write_text(json.dumps(payload, indent=2))
-
-    chunks = build_chunks(turns, env, pauses, duration)
-    (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2))
-    return chunks
 
 
 def _flatten(raw):
@@ -255,35 +234,3 @@ def _split(start, end, env, pauses):
     return _split(start, a, env, pauses) + _split(b, end, env, pauses)
 
 
-def build_chunks(turns, env, pauses, duration):
-    # speaker changes and long pauses always end a run
-    runs = []
-    for speaker, start, end in turns:
-        if runs and runs[-1][0] == speaker and start - runs[-1][2] < LONG_PAUSE:
-            runs[-1][2] = end
-        else:
-            runs.append([speaker, start, end])
-
-    pieces = [(speaker, a, b) for speaker, start, end in runs for a, b in _split(start, end, env, pauses)]
-
-    chunks = []
-    for i, (speaker, start, end) in enumerate(pieces):
-        lo = start - PAD
-        if i > 0:
-            lo = max(lo, (pieces[i - 1][2] + start) / 2)
-        hi = end + PAD
-        if i + 1 < len(pieces):
-            hi = min(hi, (end + pieces[i + 1][1]) / 2)
-        chunks.append(
-            {
-                "id": i,
-                "speaker": speaker,
-                # float(): cut points come from numpy, and numpy scalars leak into later stages
-                "start": round(float(start), 3),
-                "end": round(float(end), 3),
-                "cut_start": round(float(max(lo, 0.0)), 3),
-                "cut_end": round(float(min(hi, duration)), 3),
-                "text": None,
-            }
-        )
-    return chunks
