@@ -1,4 +1,22 @@
 #!/bin/bash
+# What this file does, in plain English
+#
+# This wrapper script launches one visual / lip-sync step (`faces`, `prepass`, `worker`, or `syncscore`) as an
+# isolated subprocess inside the LatentSync virtual environment (`/data1/pratyaymishra_data/latentsync/venv`),
+# pinned to a qualified GPU and jailed inside a hard system RAM limit (`systemd-run --user --scope`).
+#
+# How the script works and why:
+# 1. Separate venv (`VENV`): InsightFace, ONNX Runtime, PySceneDetect, DeepCache, and LatentSync have dependencies
+#    that differ from the main FastAPI backend's `venv`, so `studio._lipsync_proc` invokes them through this script.
+# 2. GPU selection (`BUSY` and `nvidia-smi` loop): Queries `nvidia-smi --query-compute-apps=pid,gpu_bus_id` and
+#    ignores `$PPID` (the app's own FastAPI backend process, which is allowed to share its GPU if no dedicated idle
+#    GPU is available), then picks the first GPU with no other compute processes and at least 8000 MB (`8 GB`) of
+#    free VRAM. If no GPU qualifies, it exits with code 1 rather than crashing mid-inference with CUDA OOM.
+# 3. Hard RAM cap (`systemd-run --user --scope -p MemoryMax="$MEM_MAX" -p MemorySwapMax=0`): Caps anonymous + page
+#    cache memory at `LIPSYNC_MEM_MAX` (default `12G`) with swap disabled. If a pathological video causes a memory
+#    spike, the Linux kernel OOM-kills only this transient systemd scope (`signal 9`, which `studio._lipsync_proc`
+#    reports cleanly) instead of hanging the host machine or killing the main FastAPI server.
+
 # Run one lip-sync step for one run, with a hard RAM cap and only a free GPU.
 #   lipsync/run.sh faces <run dir> [video name]    (at diarization, see faces.py)
 #   lipsync/run.sh prepass <run dir> [--debug]

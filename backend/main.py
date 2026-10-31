@@ -1,3 +1,37 @@
+# What this file does, in plain English
+#
+# This is where the server starts (`run_app.sh` launches `uvicorn backend.main:app`). It creates the FastAPI web
+# app, serves the Studio page (`ui/index.html`), exposes endpoints for languages, voice options, voice previews, and
+# file downloads, and wires up the studio orchestrator (`studio.configure`).
+#
+# How the functions work and why:
+# - `lifespan` and `_warm_up_separator`: When the server starts, `lifespan` launches `_warm_up_separator` in a
+#   background thread. `_warm_up_separator` calls `get_separator` and runs `_demix` once on 8 seconds of random
+#   noise so the weights are loaded into VRAM and CUDA kernels are compiled upfront—that way the first user upload
+#   doesn't stall waiting for cold-start initialization, while the HTTP server still boots immediately.
+# - `get_separator`: Loads and caches the Mel-Band RoFormer checkpoints (`SEPARATOR_MODEL` for vocals and
+#   `CROWD_MODEL` for crowd noise) behind `_separator_lock` so an early upload waits for warm-up instead of loading
+#   the model a second time. It enables FlashAttention-2 across all SDPA backends (fixing a library limitation that
+#   only enabled it on A100s) and attaches a forward hook to `mask_estimators` to cast bf16 outputs back to float32
+#   because `torch.view_as_complex` in the iSTFT tail lacks a bf16 kernel.
+# - `_demix`: Runs batched overlap-add inference (`SEPARATOR_BATCH_SIZE = 4`) under bf16/fp16 autocast to keep peak
+#   VRAM under 5 GB. It reflection-pads the audio edges, slices the audio into overlapping windows, applies linear
+#   fade-in/fade-out windowing (`base_win`) so adjacent chunks crossfade seamlessly without clicks, and divides by
+#   the window weight `counter` to reconstruct the separated stereo stem.
+# - `_trim`: Cuts `[start, end]` out of an uploaded video via ffmpeg (`libx264` + `aac`). It re-encodes rather than
+#   stream-copying so the cut lands on the exact millisecond instead of snapping to the nearest video keyframe,
+#   which would throw off every timestamp in the pipeline.
+# - `extract_audio`: Runs ffmpeg to pull the soundtrack out of the working video as stereo 44.1 kHz `audio.wav`,
+#   the format Mel-Band RoFormer expects.
+# - `separate`: Runs `_demix` with the vocal model to pull speech out of `audio.wav`. Because the vocal model
+#   treats cheering, laughter, and applause as "vocals", `separate` runs a second `_demix` pass with `CROWD_MODEL`
+#   (when `CROWD_SEPARATION` is enabled) to extract `crowd.wav` from the vocals and subtract it out. That way crowd
+#   reactions stay in `bg_noise.wav` (`mix_np - vocals`) and aren't wiped out when speech is replaced by the dub.
+# - `languages`, `tts_options`, `tts_sample`, `job_dir`, and `download`: FastAPI route handlers and helpers that
+#   return supported ASR/translation languages (`languages`), voice/style metadata (`tts_options`), on-demand voice
+#   preview audio (`tts_sample`, delegating to `samples.clip`), validate 32-hex run IDs (`job_dir` so path traversal
+#   is impossible), and stream run artifacts (`download`) back to the browser.
+
 import mimetypes
 import re
 import subprocess
@@ -293,7 +327,7 @@ async def download(job_id: str, stem: str):
         filename, media_type = "dubbed.mp4", "video/mp4"
     elif stem == "lipsynced_video":
         filename, media_type = "lipsynced.mp4", "video/mp4"
-    elif stem in ("diarization", "chunks", "pauses"):
+    elif stem in ("diarization", "chunks"):
         filename, media_type = f"{stem}.json", "application/json"
     else:
         raise HTTPException(status_code=400, detail="invalid stem")

@@ -1,3 +1,47 @@
+# What this file does, in plain English
+#
+# This file lets the user start a dubbing run from a YouTube link instead of uploading a local video file. It first
+# probes the video's metadata (title, duration, thumbnail) without downloading media so the user can pick a time
+# range (`start_s..end_s`, up to 60 minutes and 720p), then downloads only that range into
+# `storage/_youtube/<fetch_id>/` with live progress reporting before `studio.create_run` moves the file into the new
+# run's folder.
+#
+# Why: downloading only the selected time slice over HTTP range requests is far faster and uses much less disk space
+# than fetching an entire multi-hour lecture. And for security (preventing SSRF or command-injection via arbitrary
+# URLs), `video_url` only accepts known YouTube hosts, extracts the 11-character video ID, and reconstructs a clean
+# `https://www.youtube.com/watch?v=<id>` URL itself.
+#
+# How the functions work and why:
+# - `configure`, `video_url`, `_dir`, `_set`, `_forget`, `_wipe_files`, and `_delete_stale`:
+#   - `configure` sets `_root = storage/_youtube`.
+#   - `video_url` parses `youtube.com/watch?v=...`, `youtu.be/...`, and `/shorts|embed|v/...` links, validates the
+#     11-character `VIDEO_ID`, and returns a canonical watch URL (raising `ValueError` for anything else).
+#   - `_set` atomically updates `fetches[fetch_id]` in memory and writes `fetch.json` via a `.tmp` rename (unless
+#     `persist=False` for frequent progress ticks) so completed downloads survive a server restart.
+#   - `_forget` deletes the folder and memory entry; `_wipe_files` cleans up partial files after an error while
+#     keeping `fetch.json`; `_delete_stale` removes unused fetch folders older than `STALE_SECONDS` (24 hours).
+# - `_yt_dlp`, `_extract`, `probe`, and `_clean`:
+#   `_extract` runs `yt_dlp.YoutubeDL(..., download=False)` with `noplaylist=True` and rejects live streams or videos
+#   missing a duration. `probe` wraps `video_url` and `_extract` to return the title, duration, thumbnail, uploader,
+#   and `max_seconds` for `POST /v2/youtube/info`, using `_clean` to strip ANSI color codes and `"ERROR: "` prefixes
+#   from `yt-dlp` exceptions.
+# - `start`, `_fetch`, `_download_part`, and `Cancelled`:
+#   - `start` validates the URL, resolution (`144p..720p`), and time range (`0.5 s..60 min`), creates the fetch
+#     record with `status="checking"`, and spawns `_fetch` in a background thread.
+#   - If the user chose the whole video (`section is None`), `_fetch` downloads via `yt-dlp` with a `hook` that tracks
+#     per-stream byte progress into `percent` and raises `Cancelled` if the user called `discard`.
+#   - If the user selected a sub-range (`section`), `_fetch` calls `_download_part` instead of `yt-dlp`'s built-in
+#     `download_ranges`. Why: `yt-dlp`'s `download_ranges` blocks until `ffmpeg` finishes without reporting progress,
+#     and the statically linked `imageio_ffmpeg` binary segfaults on HTTPS URLs. `_download_part` therefore invokes
+#     the system's dynamically linked `NET_FFMPEG_BIN` directly with `-ss`, `-t`, and `-progress pipe:1` on the
+#     stream URLs from `info["requested_formats"]`, parsing `out_time_us` lines every ~0.5 s to update `percent` in
+#     real time and killing the subprocess immediately if the fetch is discarded.
+# - `get`, `video_path`, `take`, and `discard`:
+#   `get` returns the fetch record from memory or `fetch.json` (marking any download that was interrupted by a server
+#   restart as an error). `video_path` returns the path to the finished `.mp4`. `take` moves the finished video into
+#   the new studio run's directory and calls `_forget`. `discard` sets an active download to `"discarded"` (so its
+#   progress hook or ffmpeg loop aborts and cleans up) or immediately forgets an idle fetch.
+
 """YouTube downloads for the studio (see pipeline.md). A link is first probed (title, length,
 thumbnail; nothing downloaded), so the user can pick the part of the video they want. Only that part is then
 downloaded, into storage/_youtube/<fetch_id>/. The UI then creates a run from the fetch straight away, which

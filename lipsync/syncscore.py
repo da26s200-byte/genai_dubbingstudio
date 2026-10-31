@@ -1,3 +1,26 @@
+# What this file does, in plain English
+#
+# This file measures audio-visual lip-sync confidence using SyncNet (`checkpoints/auxiliary/syncnet_v2.model` from
+# the LatentSync repository). `lipsync/worker.py` imports `load_scorer` and `unsynced` as a quality gate on every
+# generated lip-sync clip, and the file can also be run standalone (`lipsync/run.sh syncscore <run dir>`) to re-score
+# all clips of a finished run into `lipsync/syncscore.json`.
+#
+# Why: generative lip-sync models occasionally produce blurry mouths, fail to track an extreme head turn, or hallucinate
+# lip motion during silence. By scoring both the newly synced crop and the original unsynced crop paired with the
+# exact same dubbed audio, `worker.py` only keeps a clip when its SyncNet confidence is at least `KEEP_MIN` (3.0) and
+# beats the unsynced crop by at least `KEEP_GAIN` (1.5).
+#
+# How the functions work and why:
+# - `load_scorer(work)`: Symlinks LatentSync's `checkpoints`, `eval`, and `latentsync` directories into `work`, loads
+#   `SyncNetEval` (`syncnet_v2.model`) and `SyncNetDetector` (S3FD face detector) on CUDA, and returns a `score(video)`
+#   closure. When `score(video)` is called, it runs `detector` with `min_track=MIN_TRACK` (25 frames = 1 s at 25 fps,
+#   lowered from LatentSync's stock 50 frames so speaking ranges between 1 s and 2 s aren't left unscored) and
+#   returns the mean SyncNet confidence across detected face crops (or `None` if no track of >= 25 frames is found).
+# - `unsynced(clip_dir, rid, out)`: Muxes the original unsynced face crop `<rid>_in.mp4` with the dubbed audio clip
+#   `<rid>.wav` via `ffmpeg` to produce the baseline reference video that the LatentSync clip must beat.
+# - `main()`: Standalone CLI entry point that iterates over `lipsync/clips.json`, scores both `clips/<id>.mp4`
+#   (`synced`) and `unsynced(...)` (`unsynced`) via `load_scorer`, prints each result, and saves `lipsync/syncscore.json`.
+
 """SyncNet lip-sync confidence (LatentSync's eval/eval_sync_conf.py): the worker's keep-or-drop check, and a
 standalone re-scorer for tests.
 

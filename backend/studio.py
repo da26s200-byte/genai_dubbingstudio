@@ -1,3 +1,88 @@
+# What this file does, in plain English
+#
+# This is the orchestrator ("manager") of the entire dubbing pipeline (`APIRouter(prefix="/v2")`). Rather than doing
+# heavy signal processing or model inference itself, it coordinates all the other modules in sequence, tracks live
+# progress in memory, and persists every finished step to `storage/<run_id>/run.json` and `chunks.json` so runs can
+# be reopened across server restarts and individual user edits only recompute what changed.
+#
+# How the functions work and why:
+# - Configuration & concurrency (`configure`, `_set`, `_claim`, `_start`, `_run_dir`, `_now`):
+#   `configure` receives the storage path, ffmpeg binary, and media helpers (`_trim`, `extract_audio`, `separate`)
+#   from `main.py`. In-memory `runs[run_id]` records are never mutated in place: `_set` replaces the dict under
+#   `_lock` and increments `version` so concurrent HTTP requests can safely serialize a snapshot while a background
+#   thread moves on. `_claim` atomically checks that a run's status isn't in `RUNNING` before starting a new step
+#   (returning 409 otherwise) so two jobs never clobber the same run. `_start` spawns a daemon thread for a pipeline
+#   step and catches unhandled exceptions into `status="error"` and `failed_at`.
+# - Persistence & state building (`_save_info`, `_read_info`, `_load`, `_record`, `_summary`, `_reached`, `_advance`,
+#   `_mark_stale`, `_unstale`):
+#   `_load` reads `run.json` and `chunks.json` from disk (running `_upgrade` for legacy formats) and populates `runs`
+#   if needed. `_record` assembles the complete payload the UI polls (`GET /v2/runs/{id}`), combining metadata,
+#   `_speakers`, `_segments`, progress counters (`_asr_done`, `_translate_done`, `_translate_total`, `_review_done`,
+#   `_review_total`, `_tts_done`, `_tts_total`), and `_voices`. `_advance` moves `info["stage"]` forward along
+#   `STAGES` (`diarized` -> `transcribed` -> `translated` -> `dubbed`) without regressing it when an earlier stage
+#   is redone; instead, `_mark_stale` flags downstream stages (`translation`, `dub`, `lipsync`) as stale until they
+#   are re-run and cleared by `_unstale`.
+# - Segment & sub-chunk representation (`_segments`, `_sub_review`, `_find`, `_unmerge`, `_merge_again`,
+#   `_split_punctuated`, `_upgrade`, `_set_flag`, `_clear_all`):
+#   Speech is initially split into short pause-separated pieces (`cuts.py`), then merged across cuts into translation
+#   units (`asr.merge_chunks`) with the original pieces preserved in `sub_chunks`. `_segments` builds one UI row per
+#   chunk (with `inner_pauses` showing merged cuts). When ASR is re-run, `_unmerge` unpacks `sub_chunks` back into
+#   short pieces, and `_merge_again` re-merges them while carrying over existing translations/dubs from `before` and
+#   marking any chunk whose text changed with `retranslate` and `refresh`. After Gemini cleans up a merged chunk's
+#   transcript, `_split_punctuated` distributes the cleaned words back across `sub_chunks` proportionally by word
+#   count so sub-chunk views stay aligned. `_set_flag` and `_clear_all` propagate edit flags (`text_edited`,
+#   `translation_edited`, `retranslate`, `refresh`) between a parent chunk and its `sub_chunks`.
+# - Speaker & voice helpers (`_speakers`, `_speaker_numbers`, `_voices`):
+#   `_speakers` tallies segment counts and durations per speaker, attaches gender info from `gender.load_details`
+#   and portrait URLs from `portraits.load`, and includes manually added speakers (`added_speakers`) even when they
+#   have 0 segments. `_voices` orders active speakers via `tts.by_talk_time` so the most prominent speakers get the
+#   top-ranked voices from `tts.suggest_voices`.
+# - Stage 1 — Ingest & diarization (`create_run`, `_diarize_step`, `_faces_step`, plus YouTube routes `youtube_info`,
+#   `fetch_youtube`, `get_youtube`, `get_youtube_video`, `discard_youtube`):
+#   `create_run` validates the upload or finished YouTube `fetch_id`, checks the Bodhan ASR key upfront (so a run
+#   doesn't fail after minutes of GPU work), saves the video, and starts `_diarize_step`. `_diarize_step` trims the
+#   video if a range was chosen, extracts `audio.wav`, separates `vocals.wav` and `bg_noise.wav`, runs
+#   `diarization.diarize_vocals`, calls `_faces_step` (which acquires `_lipsync_slot`, runs `lipsync/run.sh faces`
+#   via `_lipsync_proc`, applies face-based speaker fixes via `diarization.apply_faces`, and crops speaker avatars
+#   via `portraits.build`), and finally cuts turns at pauses via `cuts.split_pieces`.
+# - Stage 2 — ASR, cut checks & cleanup (`transcribe_run`, `_asr_step`, `_check_target`):
+#   `transcribe_run` verifies every segment has a speaker (none left `null` by a split) and starts `_asr_step`.
+#   `_asr_step` runs `cuts.transcribe_pieces` on each piece, waits `cuts.ASR_RETRY_DELAY_S` (180 s) to give failed
+#   pieces one retry, saves `chunks_asr_raw.json`, asks Gemma which same-speaker cuts to join (`cuts.check_cuts`)
+#   and which short segments to attach to a neighbor (`cuts.short_joins`), merges them (`asr.merge_chunks` or
+#   `_merge_again`), cleans up punctuation and misheard words (`asr.punctuate_chunks`), and chains into
+#   `_translate_step` if a `target_language` was requested.
+# - Stage 3 — Translation & LLM review (`translate_run`, `_translate_step`, `default_review_prompt`,
+#   `set_review_prompt`, `review_run`, `_review_step`, `_review_only_step`):
+#   `_translate_step` batches segments through `translate.translate_chunks` and immediately runs `_review_step`,
+#   which calls `review.review_chunks` (using any custom prompt saved by `set_review_prompt`) to fix translations
+#   that are too long, literal, or wrong in gender. `review_run` (`_review_only_step`) retries failed reviews or,
+#   with `redo=True`, calls `review.reset_chunks` to undo prior review edits and re-check from scratch.
+# - Stage 4 — TTS & cadence dubbing (`dub_run`, `_dub_step`, `refit_run`, `_fit_step`):
+#   `_dub_step` first translates any segments marked `retranslate` via `_retranslate`, synthesizes speech clips via
+#   `tts.synthesize_chunks` (reusing unchanged clips), and calls `_fit_step`. `_fit_step` clears any outdated
+#   lip-sync (`_clear_lipsync`) and runs `dubbing.build_speed_dub` to trim, loudness-match, cadence-align, and mix
+#   the final `dubbed.mp4`. `refit_run` runs `_fit_step` alone without making any TTS API calls.
+# - Stage 5 — Lip-sync (`lipsync_run`, `_lipsync_step`, `_clear_lipsync`, `_lipsync_info`, `_lipsync_proc`):
+#   `_lipsync_step` waits on `_lipsync_slot` (so only one heavy GPU subprocess runs at a time) and calls
+#   `_lipsync_proc` for `prepass` and `worker`, polling `lipsync/progress.json` every 2 seconds so the UI can show
+#   live ETA and batch progress, then records stats via `_lipsync_info`.
+# - User edits & single-segment refresh (`_edited_text`, `_edit_segment`, `edit_text`, `edit_translation`,
+#   `edit_speaker`, `split_segment`, `add_speaker`, `set_speaker_gender`, `speaker_face`, `refresh_segment`,
+#   `_retranslate`, `_refresh_step`, `list_runs`, `get_run`, `delete_run`):
+#   `edit_text`, `edit_translation`, and `edit_speaker` use `_edit_segment` to update a segment under `_lock` and
+#   flag it `retranslate` / `refresh`. `split_segment` splits a diarized piece at timestamp `at` into two pieces
+#   (leaving the second with `speaker=None` so the user assigns it before transcribing); in a transcribed run it
+#   splits the merged chunk instead (`_split_merged`: the piece under `at` is cut in two with no text, later chunks
+#   and their tts/ and dub/ files are numbered up by one) and starts `_refresh_step` on both parts at once.
+#   `add_speaker` creates a new speaker ID with manual gender and optional voice. `refresh_segment` launches
+#   `_refresh_step`, which redoes only those chunks: ASR of pieces with no transcript and their clean-up,
+#   `_retranslate` (preserving unedited sub-chunk manual translations) and the check of the new translations,
+#   `tts.synthesize_chunks` for those chunks, `dubbing.refit_segments` (splicing the new audio into the existing dub
+#   track at the run's speed floor), and incremental lip-sync (`worker --update t0,t1 --speakers ...`) for the
+#   affected time span and speakers (including `moved_from` if the segment changed speaker, and `dub_before`, where
+#   a split chunk's old dub played).
+
 """Studio flow (/v2): upload → separate → diarize → cut each speaker's turns at their
 pauses (cuts.py), then stop and wait for the user; on request, ASR, with every segment published as soon as its
 transcript comes back (failed ones tried once more a few minutes later), then Gemma judges every cut between two
@@ -305,11 +390,18 @@ def _unstale(info: dict, *names: str):
 
 def _speakers(run_id: str, chunks: list[dict]) -> list[dict]:
     """Per speaker: segment count, seconds of speech, the detected gender ("female", "male", "unknown";
-    None when diarization.json has none) and the URL of their face (portraits.py; None without one)."""
+    None when diarization.json has none) and the URL of their face (portraits.py; None without one). Speakers
+    the user added (run.json `added_speakers`) are listed even with no segment; segments with no speaker (left
+    by a split) count for no one."""
     jdir = _run_dir(run_id)
     genders, faces = gender.load_details(jdir), portraits.load(jdir)
+    added = (_read_info(jdir) or {}).get("added_speakers", [])
     out: dict[int, dict] = {}
+    for n in added:
+        out[n] = {"speaker": n, "segments": 0, "seconds": 0.0}
     for c in _segments(chunks):
+        if c["speaker"] is None:
+            continue
         s = out.setdefault(c["speaker"], {"speaker": c["speaker"], "segments": 0, "seconds": 0.0})
         s["segments"] += 1
         s["seconds"] += c["end"] - c["start"]
@@ -320,6 +412,7 @@ def _speakers(run_id: str, chunks: list[dict]) -> list[dict]:
             "gender": genders.get(s["speaker"], {}).get("gender"),
             "gender_confidence": genders.get(s["speaker"], {}).get("confidence"),
             "gender_manual": bool(genders.get(s["speaker"], {}).get("manual")),
+            "added": s["speaker"] in added,
             "face_url": f"/v2/runs/{run_id}/speakers/{s['speaker']}/face?v={faces[s['speaker']]}"
             if s["speaker"] in faces else None,
         }
@@ -364,7 +457,8 @@ def _tts_done(chunks: list[dict]) -> int:
 def _voices(jdir: Path, info: dict, chunks: list[dict]) -> dict:
     """A voice per speaker, as {"1": voice}: the last dub's voices, the others assigned automatically by the
     detected gender, the longest speaker first (None where the gender is unknown: the user picks)."""
-    speakers = tts.by_talk_time(chunks)  # the longest speaker gets the best voice
+    # the longest speaker gets the best voice; segments left without a speaker by a split don't count
+    speakers = tts.by_talk_time([c for c in chunks if c["speaker"] is not None])
     chosen = {int(s): v for s, v in (info.get("voices") or {}).items()}
     return tts.suggest_voices(jdir, speakers, info.get("target_language"), chosen)
 
@@ -409,6 +503,7 @@ def _record(run_id: str, info: dict, chunks: list[dict]) -> dict:
         "lipsync": info.get("lipsync"),
         "lipsync_video_url": f"/download/{run_id}/lipsynced_video" if info.get("lipsync") else None,
         "refreshes": info.get("refreshes", 0),
+        "deleted_segments": info.get("deleted_segments", []),
     }
 
 
@@ -611,10 +706,12 @@ def transcribe_run(run_id: str, body: dict = Body(default={})):
     published as it returns. A run that's already transcribed is returned as it is (no requests), unless
     {"redo": true}: then every segment is transcribed again, optionally in another {"language": code}. The
     translation, dub and lip-sync are kept but marked outdated (`stale`) until they are run again."""
-    jdir, info, _ = _load(run_id)
+    jdir, info, chunks = _load(run_id)
     redo = bool(body.get("redo"))
     if _reached(info, "transcribed") and not redo:
         return runs[run_id]
+    if any(c["speaker"] is None for c in chunks):
+        raise HTTPException(status_code=409, detail="give every segment a speaker first")
     language = body.get("language") or None
     if language is not None and language not in asr.LANGUAGES:
         raise HTTPException(status_code=400, detail=f"unsupported language: {language}")
@@ -788,8 +885,8 @@ def edit_speaker(run_id: str, seg_id: int, body: dict = Body(default={})):
     dubbed run the segment is marked `refresh`: POST .../refresh redoes its speech with its new speaker's voice,
     and its lip-sync for both speakers (`moved_from` keeps the earlier ones, whose old clips there must go)."""
     speaker = body.get("speaker")
-    _, _, chunks = _load(run_id)
-    if not isinstance(speaker, int) or speaker not in {c["speaker"] for c in chunks}:
+    _, info, chunks = _load(run_id)
+    if not isinstance(speaker, int) or speaker not in _speaker_numbers(info, chunks):
         raise HTTPException(status_code=400, detail="speaker must be one of the run's speakers")
 
     def edit(info, c, s):
@@ -807,29 +904,323 @@ def edit_speaker(run_id: str, seg_id: int, body: dict = Body(default={})):
     return runs[run_id]
 
 
+def _speaker_numbers(info: dict, chunks: list[dict]) -> set[int]:
+    """The run's speakers: those with segments and those the user added."""
+    return {c["speaker"] for c in chunks if c["speaker"] is not None} | set(info.get("added_speakers", []))
+
+
+@router.post("/runs/{run_id}/segments/split")
+def split_segment(run_id: str, body: dict = Body(default={})):
+    """Split the segment playing at body {"at": seconds} in two there. Each part must be at least cuts.MIN_PIECE_S
+    long. The segments are numbered again in time order, and any chunks_asr_raw.json is removed, so a redo starts
+    from the split segments.
+
+    Before transcription (stage "diarized"), the first part keeps the speaker; the second has none (speaker null)
+    until one is picked, and the run can't be transcribed meanwhile.
+
+    Once transcribed, both parts keep the speaker (the second can be moved after) and the merged chunk is split
+    (_split_merged): its piece playing at `at`, if any, is cut in two with no text, and both parts are marked
+    `refresh` (and `retranslate` once translated). Their refresh starts at once (status "refreshing", as POST
+    .../refresh, which also retries it): ASR of the cut piece, clean-up, translation and check, then in a dubbed run
+    speech, fit and lip-sync of both parts."""
+    at = body.get("at")
+    if not isinstance(at, (int, float)):
+        raise HTTPException(status_code=400, detail="at must be a time in seconds")
+    jdir, info, _ = _load(run_id)
+    merged = info["stage"] != "diarized"
+    if merged:
+        _refresh_keys(info, need_asr=True, translate=_reached(info, "translated"))
+    with _lock:  # held throughout, so no step can start meanwhile
+        if runs.get(run_id, {}).get("status") in RUNNING:
+            raise HTTPException(status_code=409, detail="a step is already running for this run")
+        chunks = json.loads((jdir / "chunks.json").read_text())
+        i = next((i for i, c in enumerate(chunks) if c["start"] < at < c["end"]), None)
+        if i is None:
+            raise HTTPException(status_code=404, detail="no segment is playing at this time")
+        c = chunks[i]
+        if at - c["start"] < cuts.MIN_PIECE_S or c["end"] - at < cuts.MIN_PIECE_S:
+            raise HTTPException(status_code=400, detail="too close to the segment's edge to split")
+        at = round(float(at), 3)
+        if merged:
+            ids = _split_merged(jdir, info, chunks, i, at)
+        else:
+            first, second = dict(c), dict(c)
+            first.update(end=at, cut_end=at, pause_after=0.0, forced_after=False)
+            second.update(start=at, cut_start=at, speaker=None)
+            for part in (first, second):  # a transcript of the whole segment fits neither part
+                part["text"] = None
+                for k in ("error", "asr_attempts", "failed_at"):
+                    part.pop(k, None)
+            chunks[i : i + 1] = [first, second]
+            for n, x in enumerate(chunks):
+                x["id"] = n
+        (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
+        (jdir / "chunks_asr_raw.json").unlink(missing_ok=True)
+        if merged:  # claimed under the lock, so nothing starts between the split and its refresh
+            old = runs.get(run_id, {})
+            runs[run_id] = {**old, "status": "refreshing", "error": None, "version": old.get("version", 0) + 1}
+    if not merged:
+        _set(run_id, segments=_segments(chunks), asr_total=len(chunks), asr_done=_asr_done(chunks),
+             speakers=_speakers(run_id, chunks))
+        return runs[run_id]
+    _set(run_id, **_record(run_id, info, chunks), refresh={"segment": i, "segments": ids, "step": None},
+         lipsync_progress=None)
+    _start(run_id, _refresh_step, jdir, info, chunks, ids)
+    return runs[run_id]
+
+
+# what a piece cut in two loses: its transcript and everything made from it
+_CUT_PIECE_KEYS = (
+    "error", "asr_attempts", "failed_at", "text_raw", "punctuated", "text_edited", "wps", "pause_after", "slow",
+    "translation", "translation_original", "translation_reviewed", "translation_overflow", "translation_edited",
+    "retranslate", "refresh",
+)
+
+
+def _split_merged(jdir: Path, info: dict, chunks: list[dict], i: int, at: float) -> list[int]:
+    """Split the merged chunk chunks[i] of a transcribed run at `at`, in place: between two of its pieces, or by
+    cutting the piece playing at `at` in two (each part >= cuts.MIN_PIECE_S, no text; 400 if too close to its
+    edge). Both parts are merged chunks again (asr.merge_chunks), with the speaker, marked `refresh` (and
+    `retranslate` once translated) and not `punctuated`, so their refresh redoes the clean-up; a part with a
+    segment the user edited keeps the mark. The old chunk's speech and dub clips are deleted; where its dub played
+    is kept in `dub_before` for the lip-sync update, as is any pending `moved_from`. The chunks after are numbered
+    up by one, with their tts/ and dub/ files and dub units; the pieces are numbered again 0..P-1. Chunks fitted in
+    one block with the old chunk (a dub from before every chunk was fitted alone) are marked `refresh` too.
+    Returns the ids to refresh."""
+    c = chunks[i]
+    cid = c["id"]
+    subs = c.get("sub_chunks") or [c]
+    k = next((k for k, s in enumerate(subs) if s["start"] < at < s["end"]), None)
+    if k is None:  # between two pieces: no piece needs a new transcript
+        before = [dict(s) for s in subs if s["end"] <= at]
+        after = [dict(s) for s in subs if s["start"] >= at]
+    else:
+        s = subs[k]
+        if at - s["start"] < cuts.MIN_PIECE_S or s["end"] - at < cuts.MIN_PIECE_S:
+            raise HTTPException(status_code=400, detail="too close to the edge of a segment's piece to split")
+        a, b = dict(s), dict(s)
+        a.update(end=at, cut_end=at, forced_after=False)
+        b.update(start=at, cut_start=at)
+        for part in (a, b):
+            part["text"] = None
+            for key in _CUT_PIECE_KEYS:
+                part.pop(key, None)
+        for key in ("cut_reason", "short_reason"):  # the reason for the join after the piece: b's now
+            a.pop(key, None)
+        before, after = [dict(x) for x in subs[:k]] + [a], [b] + [dict(x) for x in subs[k + 1 :]]
+
+    by_id = {x["id"]: x for x in chunks}
+    d = c.get("dub")
+    span = [c["start"], c["end"]]
+    block = []
+    if d:  # where its dub played, as in dubbing.refit_segments
+        u0 = by_id[d["unit"]]["start"]
+        ps = u0 + (c["start"] - u0) / d["speed"]
+        span = [round(min(c["start"], ps), 3), round(max(c["end"], ps + d["duration"]), 3)]
+        block = [x for x in chunks if x is not c and x.get("dub") and x["dub"]["unit"] == d["unit"]]
+        if d["unit"] == cid:
+            (jdir / "dub" / f"{cid:04d}.wav").unlink(missing_ok=True)
+    if c.get("tts_file"):
+        (jdir / c["tts_file"]).unlink(missing_ok=True)
+
+    parts = []
+    for g in (before, after):
+        part = asr.merge_chunks(g, joins={x["id"] for x in g})[0]
+        part["punctuated"] = False
+        for flag in ("text_edited", "translation_edited"):
+            if any(x.get(flag) for x in part["sub_chunks"]):
+                part[flag] = True
+        part["refresh"] = True
+        if _reached(info, "translated"):
+            part["retranslate"] = True
+        if info["stage"] == "dubbed":
+            part["dub_before"] = span
+            if c.get("moved_from"):
+                part["moved_from"] = c["moved_from"]
+        parts.append(part)
+
+    for x in reversed(chunks[i + 1 :]):  # numbered up by one, from the end, so no file is overwritten
+        n = x["id"] + 1
+        if x.get("tts_file") and (jdir / x["tts_file"]).exists():
+            (jdir / x["tts_file"]).rename(jdir / "tts" / f"{n:04d}.wav")
+            x["tts_file"] = f"tts/{n:04d}.wav"
+        if (jdir / "dub" / f"{x['id']:04d}.wav").exists():
+            (jdir / "dub" / f"{x['id']:04d}.wav").rename(jdir / "dub" / f"{n:04d}.wav")
+        x["id"] = n
+    chunks[i : i + 1] = parts
+    for n, x in enumerate(chunks):
+        x["id"] = n
+        if x.get("dub") and x["dub"]["unit"] > cid:
+            x["dub"]["unit"] += 1
+    for n, piece in enumerate(p for x in chunks for p in x.get("sub_chunks") or []):
+        piece["id"] = n
+    for x in block:
+        _set_flag(x, x, "refresh")
+    return sorted({cid, cid + 1, *(x["id"] for x in block)})
+
+
+@router.delete("/runs/{run_id}/segments/{seg_id}")
+def delete_segment(run_id: str, seg_id: int):
+    """Delete a segment: its span then keeps the original audio and video. The chunk leaves chunks.json (every later
+    step ignores it; run.json `deleted_segments` keeps what it was), the chunks after it are numbered down by one
+    and any chunks_asr_raw.json is removed, so a redo of the transcription doesn't bring it back. In a dubbed run
+    its speech and dub clips are deleted and the dub is mixed again (_remix_step, status "refreshing", as a
+    refresh): with no segment there, the original vocals play over the background, as in any gap; if the run was
+    lip-synced, that span is lip-synced again, so the original frames show where its clips were."""
+    jdir, info, _ = _load(run_id)
+    dubbed = info["stage"] == "dubbed"
+    with _lock:  # held throughout, so no step can start meanwhile
+        if runs.get(run_id, {}).get("status") in RUNNING:
+            raise HTTPException(status_code=409, detail="a step is already running for this run")
+        chunks = json.loads((jdir / "chunks.json").read_text())
+        i = next((i for i, c in enumerate(chunks) if c["id"] == seg_id), None)
+        if i is None:
+            raise HTTPException(status_code=404, detail="no segment with this id")
+        if len(chunks) == 1:
+            raise HTTPException(status_code=409, detail="the run's only segment can't be deleted")
+        c = chunks[i]
+        span, speakers = _remove_chunk(jdir, chunks, i)
+        info = _read_info(jdir)
+        info["deleted_segments"] = [*info.get("deleted_segments", []), {
+            "start": c["start"], "end": c["end"], "speaker": c["speaker"], "text": c.get("text"),
+            "translation": c.get("translation"), "deleted": _now(),
+        }]
+        _save_info(jdir, info)
+        (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
+        (jdir / "chunks_asr_raw.json").unlink(missing_ok=True)
+        if dubbed:  # claimed under the lock, so nothing starts between the deletion and the new mix
+            old = runs.get(run_id, {})
+            runs[run_id] = {**old, "status": "refreshing", "error": None, "version": old.get("version", 0) + 1}
+    if not dubbed:
+        _set(run_id, **_record(run_id, info, chunks))
+        return runs[run_id]
+    _set(run_id, **_record(run_id, info, chunks), refresh={"segment": None, "segments": [], "step": None, "deleted": True},
+         lipsync_progress=None)
+    _start(run_id, _remix_step, jdir, info, chunks, span, speakers)
+    return runs[run_id]
+
+
+def _remove_chunk(jdir: Path, chunks: list[dict], i: int) -> tuple[list[float], list[int]]:
+    """Take chunks[i] out, in place: its tts/ and dub/ clips deleted, the chunks after it numbered down by one with
+    their files and dub units, the pieces numbered again 0..P-1. Chunks fitted in one block with it (a dub from
+    before every chunk was fitted alone) lose their dub and are marked `refresh` (with `dub_before`). Returns where
+    its dub (and the block's) played, or its own span, and the speakers there, for the lip-sync update."""
+    c = chunks.pop(i)
+    cid = c["id"]
+    by_id = {x["id"]: x for x in [*chunks, c]}
+
+    def played(x):  # where x's dub played, as in dubbing.refit_segments
+        d = x["dub"]
+        u0 = by_id[d["unit"]]["start"]
+        ps = u0 + (x["start"] - u0) / d["speed"]
+        return [round(min(x["start"], ps), 3), round(max(x["end"], ps + d["duration"]), 3)]
+
+    span, speakers = [c["start"], c["end"]], {c["speaker"]}
+    d = c.get("dub")
+    if d:
+        span = played(c)
+        for x in chunks:
+            if x.get("dub") and x["dub"]["unit"] == d["unit"]:
+                x["dub_before"] = played(x)
+                span = [min(span[0], x["dub_before"][0]), max(span[1], x["dub_before"][1])]
+                speakers.add(x["speaker"])
+                x.pop("dub")
+                _set_flag(x, x, "refresh")
+        (jdir / "dub" / f"{d['unit']:04d}.wav").unlink(missing_ok=True)
+    if c.get("tts_file"):
+        (jdir / c["tts_file"]).unlink(missing_ok=True)
+
+    for x in chunks[i:]:  # numbered down by one, from the start, so no file is overwritten
+        n = x["id"] - 1
+        if x.get("tts_file") and (jdir / x["tts_file"]).exists():
+            (jdir / x["tts_file"]).rename(jdir / "tts" / f"{n:04d}.wav")
+            x["tts_file"] = f"tts/{n:04d}.wav"
+        if (jdir / "dub" / f"{x['id']:04d}.wav").exists():
+            (jdir / "dub" / f"{x['id']:04d}.wav").rename(jdir / "dub" / f"{n:04d}.wav")
+        x["id"] = n
+    for x in chunks:
+        if x.get("dub") and x["dub"]["unit"] > cid:
+            x["dub"]["unit"] -= 1
+    for n, piece in enumerate(p for x in chunks for p in x.get("sub_chunks") or []):
+        piece["id"] = n
+    return span, sorted(s for s in speakers if s is not None)
+
+
+@router.post("/runs/{run_id}/speakers")
+def add_speaker(run_id: str, body: dict = Body(default={})):
+    """A new speaker, with no segment yet: body {"gender": "female" | "male", "voice": one of tts.ALL_VOICES or
+    null}. Numbered after every speaker the run has had; listed in run.json `added_speakers`, their gender saved in
+    diarization.json (marked `manual`, as set_speaker_gender) and their voice, if any, in run.json `voices`, so the
+    suggestions and the next dub keep it. Returns the record, with the new speaker's number as `added_speaker`.
+    Such a speaker has no face and no diarization turns, so the lip-sync finds no person for them."""
+    gender_value, voice = body.get("gender"), body.get("voice") or None
+    if gender_value not in ("female", "male"):
+        raise HTTPException(status_code=400, detail='gender must be "female" or "male"')
+    if voice is not None and voice not in tts.ALL_VOICES:
+        raise HTTPException(status_code=400, detail=f"unknown voice: {voice}")
+    jdir, _, chunks = _load(run_id)
+    with _lock:  # held throughout, so no step can start meanwhile
+        if runs.get(run_id, {}).get("status") in RUNNING:
+            raise HTTPException(status_code=409, detail="a step is already running for this run")
+        info = _read_info(jdir)
+        path = jdir / "diarization.json"
+        data = json.loads(path.read_text())
+        known = _speaker_numbers(info, chunks) | {int(s) for s in data.get("genders") or {}} | {
+            t["speaker"] for t in data.get("turns") or []
+        }
+        speaker = max(known, default=-1) + 1
+        data.setdefault("genders", {})[str(speaker)] = {
+            "gender": gender_value, "confidence": None, "seconds": 0, "manual": True,
+        }
+        path.write_text(json.dumps(data, indent=2))
+        info["added_speakers"] = [*info.get("added_speakers", []), speaker]
+        if voice:
+            info["voices"] = {**(info.get("voices") or {}), str(speaker): voice}
+        _save_info(jdir, info)
+    fields = {"speakers": _speakers(run_id, chunks)}
+    if info.get("target_language"):
+        fields["voices"] = _voices(jdir, info, chunks)
+    _set(run_id, **fields)
+    return {**runs[run_id], "added_speaker": speaker}
+
+
 @router.post("/runs/{run_id}/segments/{seg_id}/refresh")
 def refresh_segment(run_id: str, seg_id: int):
-    """Redo one edited segment (marked `refresh`) and nothing else: its translation if its transcript was
-    edited, then, in a dubbed run, its speech with the run's voices and style, its fit spliced into the dub, and, if the run was lip-synced, the lip-sync of its part. Status "refreshing"; the record's
-    `refresh` = {segment, step} says which part is running."""
+    """Redo one edited segment (marked `refresh`) and nothing else: the transcript of a piece left without one by a
+    split, and its clean-up; its translation if its transcript was edited (or split), and the check of a new
+    translation; then, in a dubbed run, its speech with the run's voices and style, its fit spliced into the dub,
+    and, if the run was lip-synced, the lip-sync of its part. Status "refreshing"; the record's `refresh` =
+    {segment, segments, step} says which part is running."""
     jdir, info, chunks = _load(run_id)
     c, _ = _find(chunks, seg_id)  # the merged chunk is translated and dubbed as one, so it is refreshed whole
     if c is None:
         raise HTTPException(status_code=404, detail="no segment with this id")
     if not c.get("refresh"):
         raise HTTPException(status_code=409, detail="nothing to refresh: the segment wasn't edited since")
+    _refresh_keys(info, need_asr=_needs_asr(c), translate=bool(c.get("retranslate")))
+    if not _claim(run_id, "refreshing"):
+        raise HTTPException(status_code=409, detail="a step is already running for this run")
+    _set(run_id, refresh={"segment": seg_id, "segments": [seg_id], "step": None}, lipsync_progress=None)
+    _start(run_id, _refresh_step, jdir, info, chunks, [seg_id])
+    return runs[run_id]
+
+
+def _needs_asr(c: dict) -> bool:
+    """A piece of the merged chunk `c` has no transcript: cut in two by a split, or its ASR failed."""
+    return any(s.get("text") is None for s in c.get("sub_chunks") or [c])
+
+
+def _refresh_keys(info: dict, need_asr: bool, translate: bool):
+    """500 if a refresh would need an API key that isn't set."""
     try:
-        if c.get("retranslate") and info["target_language"] != info["language"]:
+        if need_asr:
+            asr.api_key("asr")
+        if translate and info.get("target_language") and info["target_language"] != info["language"]:
             asr.api_key("translate")
         if info["stage"] == "dubbed":
             asr.api_key("tts")
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc))
-    if not _claim(run_id, "refreshing"):
-        raise HTTPException(status_code=409, detail="a step is already running for this run")
-    _set(run_id, refresh={"segment": seg_id, "step": None}, lipsync_progress=None)
-    _start(run_id, _refresh_step, jdir, info, chunks, seg_id)
-    return runs[run_id]
 
 
 @router.post("/runs/{run_id}/speakers/{speaker}/gender")
@@ -841,7 +1232,7 @@ def set_speaker_gender(run_id: str, speaker: int, body: dict = Body(default={}))
     if gender_value not in ("female", "male", "unknown"):
         raise HTTPException(status_code=400, detail='gender must be "female", "male" or "unknown"')
     jdir, info, chunks = _load(run_id)
-    if speaker not in {c["speaker"] for c in chunks}:
+    if speaker not in _speaker_numbers(info, chunks):
         raise HTTPException(status_code=404, detail="no speaker with this number")
     with _lock:  # held throughout, so no step can start meanwhile
         if runs.get(run_id, {}).get("status") in RUNNING:
@@ -1292,63 +1683,150 @@ def _retranslate(jdir: Path, info: dict, chunks: list[dict], ids: set[int]) -> l
     return [c["id"] for c in todo if c.get("retranslate")]
 
 
-def _refresh_step(run_id: str, jdir: Path, info: dict, chunks: list[dict], seg_id: int):
-    """One edited segment, the rest of the run untouched: its translation (if its transcript was edited); in a
-    dubbed run, its speech (the run's voices and style), its fit (with the dub's speed floor) spliced into the dub
-    (dubbing.refit_segments; a merged block from an older dub it was part of is taken apart, each of its segments
-    fitted alone);
-    if the run was lip-synced, the pre-pass again (it reuses faces.json) and the worker on the ranges where
-    the dub changed (--update), keeping the other clips. A failure leaves the segment marked `refresh`. `seg_id`
-    is the short segment the user refreshed; its merged chunk is what is translated and dubbed again."""
-    c, _ = _find(chunks, seg_id)
-    cid = c["id"]
+def _refresh_step(run_id: str, jdir: Path, info: dict, chunks: list[dict], seg_ids: list[int]):
+    """Edited segments (one, or the parts of a split), the rest of the run untouched: the transcript of their
+    pieces that have none (a split; one try each) and, then, the clean-up of those chunks (asr.punctuate_chunks
+    with `only`; a failure keeps the raw text); their translation if their transcript was edited or split, and the
+    check of those new translations (review.review_chunks with `only`); in a dubbed run, their speech (the run's
+    voices and style), their fit (with the dub's speed floor) spliced into the dub (dubbing.refit_segments; a
+    merged block from an older dub they were part of is taken apart, each of its segments fitted alone);
+    if the run was lip-synced, the pre-pass again (it reuses faces.json) and the worker on the span where the dub
+    changed (--update, with `dub_before`: where a split chunk's dub played), keeping the other clips. A failure
+    leaves the segments marked `refresh`. `seg_ids` are the UI row ids, i.e. the merged chunks redone."""
+    todo = [c for c in chunks if c["id"] in set(seg_ids)]
+    ids = {c["id"] for c in todo}
     start = time.perf_counter()
 
     def step(name):
-        _set(run_id, refresh={"segment": seg_id, "step": name}, segments=_segments(chunks))
+        _set(run_id, refresh={"segment": seg_ids[0], "segments": seg_ids, "step": name}, segments=_segments(chunks))
 
-    if c.get("retranslate"):
+    asr_todo = [c for c in todo if _needs_asr(c)]
+    if asr_todo:
+        step("transcribing")
+        pieces = [s for c in asr_todo for s in c.get("sub_chunks") or [c] if s.get("text") is None]
+        for p in pieces:
+            p.pop("error", None)
+        try:
+            cuts.transcribe_pieces(jdir, pieces, info["language"])
+        finally:
+            for c in asr_todo:  # the chunk's text is its pieces' (as asr.merge_chunks)
+                subs = c["sub_chunks"]
+                texts = [x["text"].strip() for x in subs if x.get("text") and x["text"].strip()]
+                errors = [x["error"] for x in subs if x.get("error")]
+                c["text"] = " ".join(texts) if texts else (None if errors else "")
+                c["text_raw"] = " ".join(x.get("text_raw", x["text"]).strip() for x in subs if x.get("text"))
+                c.pop("error", None)
+                if not texts and errors:
+                    c["error"] = "; ".join(errors)
+                for p in subs:
+                    p.pop("failed_at", None)
+            asr.mark_slow(asr_todo)
+            (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
+        failed = [p for p in pieces if p.get("error")]
+        if failed:
+            raise RuntimeError(f"ASR failed: {failed[0]['error']}")
+
+    # a new transcript, or a split one (its text is translated again, or not translated yet), is cleaned up; a
+    # chunk whose earlier clean-up failed and that keeps its translation is left as it is
+    clean = [
+        c for c in todo
+        if c.get("text") and not c.get("punctuated") and not c.get("text_edited")
+        and (c in asr_todo or c.get("retranslate") or not _reached(info, "translated"))
+    ]
+    if clean:
+        step("cleaning")
+        try:
+            asr.punctuate_chunks(jdir, chunks, info["language"], info.get("name") or "", only={c["id"] for c in clean})
+        except Exception:  # no OpenRouter key or a failed request: the transcript stays as ASR gave it
+            pass
+        for c in clean:
+            _split_punctuated(c)
+        (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
+
+    for c in todo:  # an empty transcript has nothing to translate
+        if c.get("retranslate") and not c.get("text"):
+            _clear_all(c, "retranslate")
+    retranslate = {c["id"] for c in todo if c.get("retranslate")}
+    if retranslate:
         step("translating")
-        if _retranslate(jdir, info, chunks, {cid}):
+        failed = _retranslate(jdir, info, chunks, retranslate)
+        if failed:
+            c = next(c for c in todo if c["id"] in failed)
             raise RuntimeError(f"translation failed: {c.get('translation_error')}")
+        if info["target_language"] != info["language"]:
+            step("reviewing")
+            try:
+                review.review_chunks(
+                    jdir, chunks, info["language"], info["target_language"], prompt=info.get("review_prompt"),
+                    only=retranslate,
+                )
+            except Exception:  # no key, or a bug: the new translations stay as they are (POST /review retries)
+                pass
 
     if info["stage"] == "dubbed":
         step("synthesizing")
         voices = {int(s): v for s, v in (info.get("voices") or {}).items()}
         stats = tts.synthesize_chunks(
-            jdir, chunks, info["target_language"], voices, style=info.get("tts_style"), reuse=True, only={cid}
+            jdir, chunks, info["target_language"], voices, style=info.get("tts_style"), reuse=True, only=ids
         )
         info["tts_failed"] = stats["failed"]
-        if not c.get("tts_file"):
-            raise RuntimeError(f"speech failed: {c.get('tts_error')}")
+        missing = [c for c in todo if c.get("translation") and not c.get("tts_file")]
+        if missing:
+            raise RuntimeError(f"speech failed: {missing[0].get('tts_error')}")
 
         step("dubbing")
         floor = (info.get("dub") or {}).get("speed_floor") or 1.0
-        fit = dubbing.refit_segments(jdir, chunks, {cid}, jdir / info["video"], _cfg["ffmpeg_bin"], floor)
+        fit = dubbing.refit_segments(jdir, chunks, ids, jdir / info["video"], _cfg["ffmpeg_bin"], floor)
         info["dub"] = {**info["dub"], **fit["summary"]}
         info["refreshes"] = info.get("refreshes", 0) + 1  # the dub's files changed (the UI's cache key)
         _save_info(jdir, info)
         _set(run_id, **_record(run_id, info, chunks))
 
-        if info.get("lipsync"):  # until this is done, the segment's `refresh` mark says its lip-sync is old
-            (jdir / "lipsync" / "progress.json").unlink(missing_ok=True)
-            step("lipsync_queued")
-            with _lipsync_slot:
-                step("lipsync_analysing")
-                _lipsync_proc(run_id, jdir, "prepass")
-                step("lipsyncing")
-                t0, t1 = fit["span"]
-                spk = sorted({*fit["speakers"], *c.get("moved_from", [])})  # a moved segment's old clips go too
-                _lipsync_proc(
-                    run_id, jdir, "worker", "--update", f"{t0},{t1}", "--speakers", ",".join(map(str, spk))
-                )
-            info["lipsync"] = _lipsync_info(jdir)
-            info["refreshes"] += 1
+        if info.get("lipsync"):  # until this is done, the segments' `refresh` marks say their lip-sync is old
+            spans = [fit["span"], *(c["dub_before"] for c in todo if c.get("dub_before"))]
+            # a moved segment's old clips go too
+            spk = sorted({*fit["speakers"], *(n for c in todo for n in c.get("moved_from", []))})
+            _lipsync_update(run_id, jdir, info, step, spans, spk)
 
-    _clear_all(c, "refresh")
-    c.pop("moved_from", None)
+    for c in todo:
+        _clear_all(c, "refresh")
+        c.pop("moved_from", None)
+        c.pop("dub_before", None)
     (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
     info["timings"] = {**info.get("timings", {}), "refresh": round(time.perf_counter() - start, 2)}
+    _save_info(jdir, info)
+    _set(run_id, **_record(run_id, info, chunks), status=info["stage"], refresh=None, lipsync_progress=None)
+
+
+def _lipsync_update(run_id: str, jdir: Path, info: dict, step, spans: list[list[float]], speakers: list[int]):
+    """A lip-synced run whose dub changed in `spans`: the pre-pass again (it reuses faces.json) and the worker on
+    their whole extent for `speakers` (--update), keeping the other clips. `step(name)` publishes the progress."""
+    (jdir / "lipsync" / "progress.json").unlink(missing_ok=True)
+    step("lipsync_queued")
+    with _lipsync_slot:
+        step("lipsync_analysing")
+        _lipsync_proc(run_id, jdir, "prepass")
+        step("lipsyncing")
+        t0, t1 = min(a for a, _ in spans), max(b for _, b in spans)
+        _lipsync_proc(run_id, jdir, "worker", "--update", f"{t0},{t1}", "--speakers", ",".join(map(str, speakers)))
+    info["lipsync"] = _lipsync_info(jdir)
+    info["refreshes"] = info.get("refreshes", 0) + 1
+
+
+def _remix_step(run_id: str, jdir: Path, info: dict, chunks: list[dict], span: list[float], speakers: list[int]):
+    """After a segment was deleted from a dubbed run (delete_segment): the dub mixed again from the clips there are
+    (dubbing.remix), so its span plays the original vocals, then, if the run was lip-synced, the lip-sync of that
+    span (_lipsync_update), so the original frames show there."""
+    def step(name):
+        _set(run_id, refresh={"segment": None, "segments": [], "step": name, "deleted": True})
+
+    step("dubbing")
+    info["dub"] = {**info["dub"], **dubbing.remix(jdir, chunks, jdir / info["video"], _cfg["ffmpeg_bin"])}
+    info["refreshes"] = info.get("refreshes", 0) + 1  # the dub's files changed (the UI's cache key)
+    _save_info(jdir, info)
+    _set(run_id, **_record(run_id, info, chunks))
+    if info.get("lipsync") and speakers:
+        _lipsync_update(run_id, jdir, info, step, [span], speakers)
     _save_info(jdir, info)
     _set(run_id, **_record(run_id, info, chunks), status=info["stage"], refresh=None, lipsync_progress=None)
 

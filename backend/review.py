@@ -1,3 +1,46 @@
+# What this file does, in plain English
+#
+# This is the "translation checker". Right after translation (or on demand via `POST /v2/runs/{id}/review`), it sends
+# windows of translated segments to `google/gemini-3.5-flash-lite` on OpenRouter to spot and rewrite translations that
+# have any of seven issues (`ISSUES`): `too_long`, `untranslated`, `mistranslation`, `too_literal`, `broken_meaning`
+# (clauses awkward across segment boundaries), `punctuation` (while preserving stopping points in `slow` segments),
+# or `wrong_gender` (first-person forms that don't match the speaker's detected gender).
+#
+# Why: raw machine translations are often word-for-word, run too long for the speaker's time slot (forcing unnatural
+# TTS speed-ups), or default to masculine verb endings for a female speaker. Checking and rewriting them in context
+# before TTS fixes these issues automatically while keeping `translation_original` so every edit is undoable.
+#
+# How the functions work and why:
+# - `render_prompt`, `edited`, `reset_chunks`, `api_key`, `max_chars`, and `set_translation`:
+#   - `render_prompt` substitutes `{source}` and `{target}` language names into the default `PROMPT` or a user's
+#     custom per-run review prompt.
+#   - `edited` returns True if a chunk has `text_edited` or `translation_edited`, ensuring the LLM never overwrites
+#     a line the user manually edited.
+#   - `reset_chunks` restores `chunk["translation"]` from `translation_original` via `set_translation` and clears
+#     `review` / `review_error` so a `redo` check starts cleanly from the raw machine translations.
+#   - `api_key` fetches `OPENROUTER_API_KEY` from the environment or `openrouter:` in `bodhan.txt` via `asr.api_key`.
+#   - `max_chars` calculates the character budget for a segment's slot (`(end - start) * TARGET_SPEED * rate`, with
+#     `TARGET_SPEED = 1.4` and `DEFAULT_CHARS_PER_SEC = 14.0`) so the LLM knows when a translation will exceed a
+#     comfortable speaking pace before hitting `dubbing.MAX_SPEED` (1.65x).
+#   - `set_translation` updates `chunk["translation"]` (preserving the old text in `tts_text` if a TTS clip already
+#     exists so the next dub knows the clip is stale) and calls `translate.map_sub_translations` so `sub_chunks`
+#     stay in sync.
+# - `review_chunks`, `_review_window`, `_messages`, `_parse`, `_apply`, `_finish`, `_request`, `_save_raw`,
+#   `FatalReviewError`, and `WindowError`:
+#   - `review_chunks` loads speaker genders via `gender.load(jdir)` (reading fresh from `diarization.json` so any
+#     manual gender correction by the user is respected) and processes unchecked, unedited chunks in windows of
+#     `WINDOW` (25) with `CONTEXT` (2) read-only neighbors on each side (`_messages`).
+#   - `_review_window` sends the window via `_request` (which enforces `SCHEMA` via strict `json_schema`
+#     `response_format` and logs raw payloads to `review_raw/` via `_save_raw`) and parses the reply via `_parse`.
+#     If a reply hits the token limit or fails JSON parsing (`WindowError`), `_review_window` splits the window in
+#     half and retries each half recursively.
+#   - `_apply` validates every edit returned by the model: it drops edits for non-editable IDs, duplicate edits,
+#     unknown issue tags, or empty text, and—crucially—if the model flagged `too_long` but its rewrite is actually
+#     *longer* than the original (`len(text) > len(old)`), `_apply` refuses to apply the rewrite and logs a note.
+#     For valid edits, it saves the pre-review text in `chunk["translation_original"]`, updates the translation via
+#     `set_translation`, and records `chunk["review"]`. `_finish` writes `chunks.json` and `dropped.json` and
+#     returns summary counts.
+
 """Translation check (studio flow, its own stage after translation): an LLM on OpenRouter reads each segment's source and
 translation in windows and rewrites the ones that would run too long after TTS, read wrongly where a sentence
 was cut across segments, have bad punctuation, are wrong, untranslated or too literal, or use the wrong
@@ -167,15 +210,19 @@ def set_translation(chunk: dict, text: str):
 
 
 def review_chunks(
-    jdir: Path, chunks: list[dict], source: str, target: str, progress=None, prompt: str | None = None
+    jdir: Path, chunks: list[dict], source: str, target: str, progress=None, prompt: str | None = None,
+    only: set[int] | None = None,
 ) -> dict:
     """Check every chunk with a translation and no review yet (or a failed one), WINDOW at a time. Sets
     chunk["review"] = {issues, reason, model, changed, reviewed} (reviewed: the edited text, when changed) and,
     on the first edit, chunk["translation_original"]; or chunk["review_error"]. `progress()` is called after
     each window. `prompt` is the system prompt to use (default PROMPT). chunks.json is written even when the
-    check stops early. Segments the user edited (text_edited / translation_edited) are never checked.
-    Returns stats."""
-    todo = [c for c in chunks if c.get("translation") and "review" not in c and not edited(c)]
+    check stops early. Segments the user edited (text_edited / translation_edited) are never checked. `only`:
+    chunk ids, to check just those (refreshed segments); the others are still read as context. Returns stats."""
+    todo = [
+        c for c in chunks
+        if c.get("translation") and "review" not in c and not edited(c) and (only is None or c["id"] in only)
+    ]
     for c in todo:
         c.pop("review_error", None)
     stats = {"model": MODEL, "requests": 0, "attempts": 0, "dropped": [], "error": None, "raw_dir": jdir / "review_raw"}

@@ -207,12 +207,51 @@ the LatentSync venv at `/data1/pratyaymishra_data/latentsync/venv`.
 - `PUT /v2/runs/{id}/segments/{seg}/text` — own transcript; marks `text_edited`, and once translated
   `retranslate` + `refresh`.
 - `PUT …/translation` — own translation; `translation_edited`; in a dubbed run `refresh`.
-- `PUT …/speaker` — move a chunk to another speaker; in a dubbed run `refresh` + `moved_from`.
+- `PUT …/speaker` — move a chunk to another speaker (one with segments or one added below); in a dubbed run
+  `refresh` + `moved_from`.
+- `POST /v2/runs/{id}/segments/split` (body `{at}`; UI: "Split segment at current time" under the speaker lanes,
+  at every stage) — the chunk playing at `at` becomes two (each ≥ `cuts.MIN_PIECE_S`); chunks are renumbered
+  0..N-1 in time order and `chunks_asr_raw.json` is deleted.
+  - At stage `diarized`: the first part keeps the speaker, gets `end`/`cut_end = at`, `pause_after: 0`,
+    `forced_after: false`; the second gets `speaker: null`. Both lose any `text`/`error`. `POST …/transcribe`
+    answers 409 while any chunk has `speaker: null`.
+  - Once transcribed (`_split_merged`): the merged chunk is split between two of its pieces or, if a piece plays
+    at `at`, that piece is cut in two (each ≥ `MIN_PIECE_S`, else 400) with `text: null` (and no translation or
+    edit marks). Both parts are merged chunks again (`asr.merge_chunks`) with the same speaker, `punctuated:
+    false`, `refresh` (+ `retranslate` once translated), and in a dubbed run `dub_before` (where the old chunk's
+    dub played) and any `moved_from`. The old `tts/<id>.wav` / `dub/<id>.wav` are deleted; later chunks are
+    numbered up by one with their `tts/`, `dub/` files and `dub.unit`; pieces renumbered 0..P-1; chunks fitted in
+    one old block with it get `refresh` too. The refresh of both parts (`_refresh_step`, below) starts at once,
+    status `refreshing`, `refresh.segments` = both ids. If it fails, each part keeps `refresh` and its own
+    refresh button retries it.
+- `DELETE /v2/runs/{id}/segments/{seg}` (`delete_segment`; UI: bin button next to a segment's time, at every
+  stage, after a confirm) — the segment's span keeps the original audio and video. The chunk leaves `chunks.json`
+  (so every later step, a full re-dub and the lip-sync prepass ignore it) and is listed in `run.json`
+  `deleted_segments` (`start`, `end`, `speaker`, `text`, `translation`, `deleted`); later chunks are numbered down
+  by one with their `tts/`, `dub/` files and `dub.unit`, pieces renumbered 0..P-1, `chunks_asr_raw.json` deleted
+  (so an ASR redo doesn't bring it back). 409 for the run's only segment. Chunks fitted in one old block with it
+  lose their dub and get `refresh` + `dub_before`. In a dubbed run its `tts/<id>.wav` / `dub/<id>.wav` are deleted
+  and `_remix_step` runs (status `refreshing`, `refresh.deleted: true`, step `dubbing` then `lipsync_*`):
+  `dubbing.remix` rebuilds the track from `dub/*.wav` and mixes again (no fitting), so the span is a gap and
+  `_gap_mask` lets the original vocals play over `bg_noise.wav`; if lip-synced, `_lipsync_update` (prepass +
+  `worker --update`) over where its dub played, for its speaker, so its clips go and the original frames show.
+  A neighbour's dub that runs past its slot still plays over the start of the span.
+- `POST /v2/runs/{id}/speakers` (body `{gender: female|male, voice|null}`; UI: "+ New speaker…" in a segment's
+  speaker picker, then a gender/voice dialog) — a speaker with no segments yet, numbered max(known speakers, incl.
+  `diarization.json` turns/genders) + 1: appended to `run.json` `added_speakers`, gender written to
+  `diarization.json` (`manual: true`), voice (if given) to `run.json` `voices`. Returns the record plus
+  `added_speaker`. Added speakers are listed in `speakers` (`added: true`) even with 0 segments (the dub's voice
+  picker skips those); they have no face and no diarization turns, so lip-sync finds no person for them.
 - `POST /v2/runs/{id}/speakers/{n}/gender` — manual gender in `diarization.json` (`manual: true`); re-suggests that
   speaker's voice.
-- `POST …/segments/{seg}/refresh` (`_refresh_step`) — only that chunk: retranslate if needed; in a dubbed run TTS
-  with the run's voices/style, `dubbing.refit_segments` with the dub's speed floor (rest of the dub untouched,
-  track rebuilt from `dub/*.wav`); if lip-synced, prepass again and `worker --update t0,t1 --speakers …`.
+- `POST …/segments/{seg}/refresh` (`_refresh_step`, which also takes the several chunks of a split) — only those
+  chunks: ASR (one try) of pieces with `text: null`, then clean-up (`asr.punctuate_chunks(only=…)`; failure
+  non-fatal) of chunks that got a new transcript, are retranslated, or aren't translated yet; retranslate if
+  needed, then the translation check of those (`review.review_chunks(only=…)`; failure non-fatal); in a dubbed
+  run TTS with the run's voices/style, `dubbing.refit_segments` with the dub's speed floor (rest of the dub
+  untouched, track rebuilt from `dub/*.wav` by `dubbing.remix`); if lip-synced (`_lipsync_update`), prepass again and `worker --update t0,t1
+  --speakers …` (span widened by `dub_before`, speakers incl. `moved_from`). Status steps in `refresh.step`:
+  `transcribing`, `cleaning`, `translating`, `reviewing`, `synthesizing`, `dubbing`, `lipsync_*`.
   `info["refreshes"]` bumps (UI cache key).
 - User-edited segments are never sent to the translation check.
 
@@ -231,9 +270,9 @@ the LatentSync venv at `/data1/pratyaymishra_data/latentsync/venv`.
 | `tts/<id>.wav`, `dub/<id>.wav` | TTS, fit |
 | `dubbed_vocals.wav`, `dubbed_audio.wav`, `dubbed.mp4` | mix |
 | `lipsync/` (`plan.json`, `clips/`, `clips.json`, logs), `lipsynced.mp4` | lip-sync |
-| `run.json` | run info: stage, stale, timings, language/target, voices, dub, lipsync, … |
+| `run.json` | run info: stage, stale, timings, language/target, voices, added_speakers, deleted_segments, dub, lipsync, … |
 
-Downloads: `GET /download/{run_id}/{input|vocals|bg_noise|dubbed_audio|dubbed_vocals|dubbed_video|lipsynced_video|diarization|chunks|pauses}`.
+Downloads: `GET /download/{run_id}/{input|vocals|bg_noise|dubbed_audio|dubbed_vocals|dubbed_video|lipsynced_video|diarization|chunks}`.
 
 ## External services and keys
 
@@ -247,10 +286,3 @@ Downloads: `GET /download/{run_id}/{input|vocals|bg_noise|dubbed_audio|dubbed_vo
 
 Local models: `models/` (RoFormer vocals + crowd, wav2vec2 age-gender, …), LatentSync / Light-ASD under
 `/data1/pratyaymishra_data/latentsync/`.
-
-## Side apps (reuse backend/, don't change it)
-
-- [pause_app/](pause_app/) (port 8010, `run_pause_app.sh`): where the pause-split chunking was prototyped; keeps
-  its own copy of the split / ASR / cut-check code and runs in `storage/pause_runs/`.
-- [voice_app/](voice_app/) (port 8020, `run_voice_app.sh`): listen to TTS voices per language
-  (`storage/voice_check/`).

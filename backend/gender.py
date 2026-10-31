@@ -1,3 +1,31 @@
+# What this file does, in plain English
+#
+# This file detects whether each speaker sounds female or male using a local `audeering/wav2vec2-large-robust-24-ft-age-gender`
+# model stored in `models/wav2vec2-age-gender`. If a speaker has too little speech (`< MIN_SPEECH = 3.0 s`) or the
+# model's confidence is below `MIN_CONF = 0.65`, it marks the speaker as `"unknown"` so the user can choose.
+#
+# Why: two downstream stages depend on speaker gender. First, `tts.py` uses it to automatically assign a female or
+# male voice to each speaker. Second, `review.py` passes each speaker's gender to the translation check so languages
+# with gendered first-person verb forms and adjectives (such as Hindi "main ja rahi hoon" vs. "main ja raha hoon")
+# match the speaker.
+#
+# How the functions work and why:
+# - `get_model`: Lazily loads and caches `(processor, model, device)` from `MODEL_DIR`. It defines `ModelHead` and
+#   `AgeGenderModel` inline (reproducing the model card's architecture with `age` and 3-class `gender` heads on top
+#   of `Wav2Vec2Model`) and returns `torch.softmax(self.gender(hidden), dim=1)` over mean-pooled hidden states.
+# - `_windows`: Selects up to `MAX_SECONDS` (30 s) of audio for one speaker by sorting their diarization turns
+#   longest-first (skipping fragments shorter than `MIN_TURN = 1.0 s`) and slicing them into chunks of at most
+#   `WINDOW` (10 s) so a single forward pass never uses excessive memory and the classifier hears the cleanest,
+#   longest stretches of that speaker's voice.
+# - `classify_speakers`: Groups `turns` by speaker, extracts audio windows via `_windows`, runs `AgeGenderModel` on
+#   each window, and computes a duration-weighted average of `female / (female + male)` (ignoring the third `child`
+#   class so adult voices aren't diluted). If total usable speech is at least `MIN_SPEECH` (3.0 s) and `conf`
+#   (`max(p_female, 1 - p_female)`) is at least `MIN_CONF` (0.65), it labels `"female"` or `"male"`, else
+#   `"unknown"`.
+# - `load_details` and `load`: `load_details` reads the saved `genders` map (`{speaker: {"gender", "confidence",
+#   "seconds", "manual"?}}`) from `diarization.json` with integer speaker keys. `load` filters that down to
+#   `{speaker: "female" | "male"}`, omitting `"unknown"` speakers for `tts.py` and `review.py`.
+
 import json
 from pathlib import Path
 

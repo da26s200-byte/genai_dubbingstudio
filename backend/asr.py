@@ -1,3 +1,54 @@
+# What this file does, in plain English
+#
+# "ASR" means automatic speech recognition (turning speech into text via Bodhan's `indic-transcribe` API). This file
+# holds the shared ASR utilities: reading API keys, cutting each speech piece out of `vocals_16k.wav`, rejecting
+# degenerate ASR outputs, merging pieces across the cuts chosen by `cuts.py`, detecting "slow" speakers who pause
+# mid-sentence, and cleaning up the merged transcript with Gemini (`google/gemini-3.5-flash-lite` on OpenRouter).
+#
+# Why: downstream translation and TTS can only be as good as the transcript they start from. Raw ASR output lacks
+# punctuation, splits contractions, includes stutters/fillers ("uh", "um", lecturer "right"s), and mishears domain
+# terms. Cleaning it up—while strictly guarding against LLM rewriting—makes translation accurate and gives TTS the
+# punctuation marks it needs to pause in the right places.
+#
+# How the functions work and why:
+# - `_junk_reason`: Inspects a raw ASR transcript and returns an error reason if it matches `JUNK_LOOP` (any 1–10
+#   character sequence repeated 10+ times in a row, a classic Whisper/ASR decoder loop) or if fewer than
+#   `JUNK_MIN_SCRIPT` (80%) of its letters belong to `LATIN` plus the expected Unicode script(s) for `language` in
+#   `SCRIPTS` (catching hallucinations in the wrong alphabet). `cuts._asr_once` uses this to treat junk as a failed
+#   attempt that gets retried later.
+# - `api_key` and `FatalASRError`: `api_key` looks up the credential for `"asr"`, `"translate"`, `"tts"`, or
+#   `"openrouter"` from `BODHAN_<SERVICE>_KEY` in the environment or the `<service>:<key>` line in `bodhan.txt`,
+#   so all service modules share one key loader. `FatalASRError` signals 401/402/403 errors so callers stop the job
+#   immediately instead of failing on every chunk.
+# - `_cut_chunks`: Reads `vocals_16k.wav` once and writes each piece's `[cut_start, cut_end]` slice to
+#   `chunks/<id>.wav` so `cuts.transcribe_pieces` can upload each slice to the ASR API.
+# - `merge_chunks`: Takes the individual pieces and the set of piece IDs `joins` (from `cuts.check_cuts` and
+#   `cuts.short_joins`) and groups consecutive same-speaker pieces across those cuts into merged chunks numbered
+#   `0..M-1`. It preserves the original pieces inside `chunk["sub_chunks"]`, joins their texts (inserting a comma
+#   after any piece ID in `commas` from `short_joins` if it doesn't already end in punctuation), and calls
+#   `mark_slow` at the end.
+# - `mark_slow`: Identifies slow, pause-heavy speech (such as a lecturer pausing while writing on a board) from the
+#   silence gaps between `sub_chunks` rather than words-per-second (which varies across languages). It records
+#   `wps` and `pause_share` (total inter-piece gap / chunk span), marks a chunk `slow=True` when its span is at
+#   least `SLOW_MIN_SPAN_S` (6 s), it has a gap >= `SLOW_PAUSE_S` (1.0 s), and `pause_share >= SLOW_PAUSE_SHARE`
+#   (0.2), and marks individual `sub_chunks` as `slow` when followed by a gap >= `SLOW_PAUSE_S`.
+# - `punctuate_chunks`, `_punctuate_window`, `_punct_item`, `_light_edit`, `_punct_parse`, `_punct_request`,
+#   `_punct_save_raw`, and `PunctWindowError`:
+#   - `punctuate_chunks` iterates over unpunctuated, non-user-edited chunks in windows of `PUNCT_WINDOW` (25) with
+#     `PUNCT_CONTEXT` (2) read-only neighbors on each side, passing the video `title` as topic context so the LLM
+#     can fix misheard technical terms and names.
+#   - `_punct_item` formats one chunk for the prompt; for editable `slow` chunks, it also attaches `parts` (each
+#     sub-chunk's text, `pause_after_s`, and `slow` flag) so `PUNCT_PROMPT` can place a comma or sentence break at
+#     long pauses without inventing commas where the speaker didn't pause.
+#   - `_punctuate_window` sends the window via `_punct_request` (which logs raw payloads to `punctuate_raw/` via
+#     `_punct_save_raw` and retries 429/5xx errors) and parses the JSON reply via `_punct_parse`. If the reply is
+#     truncated or malformed (`PunctWindowError`), `_punctuate_window` recursively splits the window in half and
+#     retries each half.
+#   - `_light_edit` is a safety gate against LLM hallucination or paraphrasing: it compares word tokens (ignoring
+#     case and punctuation) via `difflib.SequenceMatcher` and drops any edit that deletes more than half the words
+#     of a >6-word segment or introduces more than `max(PUNCT_MIN_NEW=3, PUNCT_MAX_NEW=0.3 * len(wa))` new words.
+#     Accepted edits preserve the original transcript in `chunk["text_raw"]` and set `chunk["punctuated"] = True`.
+
 import difflib
 import json
 import os
@@ -20,7 +71,6 @@ MAX_WAIT = 60  # cap on a single retry wait
 RETRY_AFTER_MAX = 300  # cap on a wait the server asks for (Retry-After); above MAX_WAIT so we don't retry early
 TIMEOUT = 60  # seconds per request
 
-MERGE_MAX_GAP = 0.8  # seconds: same-speaker chunks closer than this are rejoined after ASR
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 PUNCT_MODEL = "google/gemini-3.5-flash-lite"
 PUNCT_WINDOW = 25  # chunks per transcript-cleanup request ...
@@ -174,21 +224,16 @@ def api_key(service: str) -> str:
     return key
 
 
-def merge_chunks(
-    chunks: list[dict], max_gap: float = MERGE_MAX_GAP, joins: set[int] | None = None, commas: set[int] | None = None
-) -> list[dict]:
-    """Rejoin consecutive same-speaker chunks less than `max_gap` seconds apart (the mini-pause cuts made to keep
-    each ASR request short), or, given `joins` (ids of the chunks whose cut to the next is joined; cuts.check_cuts),
-    exactly across those cuts. Returns new chunks with ids 0..M-1; each keeps its parts, as they are, in
-    "sub_chunks". The merged text is made of the parts' texts, with a comma after a part in `commas` (unless its
-    text already ends in a mark); it counts as punctuated only if all of them are."""
+def merge_chunks(chunks: list[dict], joins: set[int], commas: set[int] | None = None) -> list[dict]:
+    """Rejoin consecutive same-speaker chunks across the cuts in `joins` (ids of the chunks whose cut to the next is
+    joined; cuts.check_cuts / cuts.short_joins). Returns new chunks with ids 0..M-1; each keeps its parts, as they
+    are, in "sub_chunks". The merged text is made of the parts' texts, with a comma after a part in `commas` (unless
+    its text already ends in a mark); it counts as punctuated only if all of them are."""
     commas = commas or set()
     groups: list[list[dict]] = []
     for c in chunks:
         prev = groups[-1][-1] if groups else None
-        if prev and prev["speaker"] == c["speaker"] and (
-            prev["id"] in joins if joins is not None else c["start"] - prev["end"] < max_gap
-        ):
+        if prev and prev["speaker"] == c["speaker"] and prev["id"] in joins:
             groups[-1].append(c)
         else:
             groups.append([c])
@@ -247,18 +292,24 @@ class PunctWindowError(RuntimeError):
     """The reply was unusable in a way a smaller window may fix (too large, truncated, not JSON)."""
 
 
-def punctuate_chunks(jdir: Path, chunks: list[dict], language: str, title: str = "", progress=None) -> dict:
+def punctuate_chunks(
+    jdir: Path, chunks: list[dict], language: str, title: str = "", progress=None, only: set[int] | None = None
+) -> dict:
     """Clean each chunk's text via OpenRouter (PUNCT_MODEL): punctuation, capitalization, misheard words, fillers
     and stutters; PUNCT_WINDOW chunks per request with PUNCT_CONTEXT read-only neighbours each side, the video's
     `title` as the topic. The text before is kept in chunk["text_raw"]; a reply that changes too much (_light_edit)
     is dropped. Chunks done are marked "punctuated", so a retry only sends the rest; chunks the user edited
     (text_edited) are left alone. A chunk the model fails on keeps its text. `progress()` is called after each
-    window. chunks.json is written at the end. Raises RuntimeError if there is no OpenRouter key."""
+    window. `only`: chunk ids, to clean just those (a split segment); the others are still read as context.
+    chunks.json is written at the end. Raises RuntimeError if there is no OpenRouter key."""
     key = os.environ.get("OPENROUTER_API_KEY", "").strip() or api_key("openrouter")
     if any("sub_chunks" in c and "slow" not in c for c in chunks):
         mark_slow(chunks)
     order = [c for c in chunks if c.get("text")]
-    todo = [c for c in order if not c.get("punctuated") and not c.get("text_edited")]
+    todo = [
+        c for c in order
+        if not c.get("punctuated") and not c.get("text_edited") and (only is None or c["id"] in only)
+    ]
     stats = {"model": PUNCT_MODEL, "requests": 0, "attempts": 0, "changed": 0, "dropped": 0, "failed": 0, "raw_dir": jdir / "punctuate_raw"}
     ctx = {
         "system": PUNCT_PROMPT.format(language=LANGUAGES.get(language, language), title=title or "(unknown)"),
@@ -459,40 +510,3 @@ def _cut_chunks(jdir: Path, chunks: list[dict]) -> list[Path]:
             o.writeframes(frames[a * width : b * width])
         paths.append(path)
     return paths
-
-
-def _transcribe_one(path: Path, language: str, key: str) -> str:
-    error = "unknown error"
-    for attempt in range(RETRIES + 1):
-        wait = min(BACKOFF * 2**attempt, MAX_WAIT)
-        try:
-            with path.open("rb") as f:
-                res = requests.post(
-                    API_URL,
-                    headers={"Authorization": f"Bearer {key}"},
-                    data={"model": MODEL, "language": language},
-                    files={"file": (path.name, f, "audio/wav")},
-                    timeout=TIMEOUT,
-                )
-        except requests.RequestException as exc:
-            error = f"request failed: {exc}"
-        else:
-            if res.status_code == 200:
-                text = res.json()["text"]
-                junk = _junk_reason(text, language)
-                if not junk:
-                    return text
-                error = f"junk transcript ({junk}): {text[:80]!r}"  # retried like a 5xx
-            else:
-                error = f"Bodhan API {res.status_code}: {res.text[:300]}"
-                if res.status_code in (401, 402, 403):
-                    raise FatalASRError(error)
-                if res.status_code != 429 and res.status_code < 500:
-                    raise RuntimeError(error)
-                try:  # honour the server's Retry-After (seconds) when it sends one, up to RETRY_AFTER_MAX
-                    wait = max(min(float(res.headers.get("Retry-After", "")), RETRY_AFTER_MAX), wait)
-                except ValueError:
-                    pass
-        if attempt < RETRIES:
-            time.sleep(wait)
-    raise RuntimeError(error)

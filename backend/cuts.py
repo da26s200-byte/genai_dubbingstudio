@@ -1,4 +1,52 @@
-"""The pause-split chunking (studio flow; tried out first in pause_app/): every speaker turn is cut at each silence
+# What this file does, in plain English
+#
+# This file decides where to cut each speaker's turns into segments, transcribes each piece, and then uses an LLM
+# (`google/gemma-4-26b-a4b-it` on OpenRouter) to decide which cuts to keep and which to join back together before
+# translation and dubbing.
+#
+# Why we cut small and then selectively rejoin:
+# Short pieces (cut at every silence >= 0.5 s) make speech-to-text more accurate and record the exact timestamps of
+# the speaker's natural pauses. However, translating half-clauses separately ruins grammar and word order—especially
+# when translating between SVO languages (like English) and verb-final SOV languages (like Hindi and most Indic
+# languages), where verbs and postpositions must move across the cut. At the same time, merging everything into
+# giant paragraphs would lose the speaker's pause timing. So we cut at every pause first, transcribe each piece,
+# and then join only the cuts where translating the two sides apart would hurt the translation (plus very short
+# fragments that sound awkward when synthesized alone).
+#
+# How the functions work and why:
+# - `split_pieces`: Takes the diarization `turns`, first joins consecutive turns of the same speaker separated by
+#   less than `SPLIT_PAUSE_S` (0.5 s), and then cuts each turn at every internal silence >= `SPLIT_PAUSE_S` using
+#   `diarization._load_envelope`, `_silence_threshold`, and `_quiet_runs`. Any piece still longer than the ASR limit
+#   is subdivided by `diarization._split` (marked `forced_after=True`), and tiny clicks/breaths `< MIN_PIECE_S`
+#   (0.2 s) are dropped. Each piece gets `cut_start` / `cut_end` padded by `diarization.PAD` (0.15 s, clamped to the
+#   midpoint with neighbors so cuts never overlap) and `pause_after`, and is saved to `pieces.json`.
+# - `transcribe_pieces`, `_asr_once`, and `RateLimited`: `transcribe_pieces` slices `vocals_16k.wav` into per-piece
+#   WAVs via `asr._cut_chunks` and calls `_asr_once` for each piece against Bodhan's `indic-transcribe` API.
+#   `_asr_once` also checks `asr._junk_reason` so hallucinated repetition loops or wrong-script outputs are rejected
+#   immediately as errors. If the API returns HTTP 429 (`RateLimited`), `transcribe_pieces` sleeps (honoring
+#   `Retry-After` or exponential backoff) and retries without counting it as a piece failure. Any other error or
+#   junk output records `error` and `failed_at` on the piece and moves on immediately so one bad clip doesn't stall
+#   the whole pass; `studio._asr_step` gives failed pieces one second chance `ASR_RETRY_DELAY_S` (180 s) later.
+#   Authentication/credit errors (`asr.FatalASRError`) abort the run immediately.
+# - `check_cuts` and `_raw`: Sends windows of `BOUNDARY_WINDOW` (40) pieces (with `BOUNDARY_CONTEXT = 3` read-only
+#   neighbors on each side) to Gemma (`BOUNDARY_MODEL`) via `_openrouter`, using `_raw` to read the unpunctuated
+#   ASR transcript. For every cut between two consecutive pieces of the same speaker (`todo`), it shows `JOIN_WORDS`
+#   (8) words on each side of `|` and asks whether translating the two sides into `target` separately would remain
+#   grammatical and keep the same clause order. It stores `cut_verdict` (`"keep"` or `"join"`) and `cut_reason` on
+#   each piece and returns the set of piece IDs whose cut to the next piece should be joined.
+# - `short_joins`: After `check_cuts`, some resulting segments are still shorter than `SHORT_CHARS` (100 chars),
+#   which gives TTS too little context to sound natural. `short_joins` runs in rounds: in each round it groups
+#   pieces across existing joins (`joins | added`) and finds any group under `SHORT_CHARS` that has a same-speaker
+#   neighbor within `SHORT_GAP_S` (1.5 s). If only one neighbor is within 1.5 s, it joins that side automatically;
+#   if both `before` and `after` qualify (`two`), it asks Gemma (`SHORT_PROMPT`) which neighbor the short fragment
+#   belongs with by meaning (falling back to the nearer gap if the model call fails), and records `short_reason`.
+#   Joined short cuts also receive a comma in `asr.merge_chunks`.
+# - `_openrouter`: Sends one JSON-mode chat completion request to OpenRouter with `BOUNDARY_REASONING = {"enabled":
+#   False}` (because enabling thinking tokens caused Gemma to second-guess until hitting the token limit; asking for
+#   `"reason"` before `"verdict"` in the JSON schema gives chain-of-thought inline instead). Retries transient
+#   errors with exponential backoff and saves every attempt to `raw_dir` (`cut_check_raw/` or `short_check_raw/`).
+
+"""The pause-split chunking (studio flow): every speaker turn is cut at each silence
 of at least SPLIT_PAUSE_S (and, past the ASR's limit, as diarization._split does); each piece is transcribed with
 one ASR attempt (the caller tries failed pieces once more, ASR_RETRY_DELAY_S later); then Gemma (BOUNDARY_MODEL)
 reads the transcripts in order and judges every cut between two pieces of one speaker: kept, unless translating
@@ -197,7 +245,8 @@ def transcribe_pieces(jdir: Path, pieces: list[dict], language: str, progress=No
 
 
 def _asr_once(path: Path, language: str, key: str) -> str:
-    """One Bodhan ASR request (as asr._transcribe_one, without its retries). Raises on a junk transcript."""
+    """One Bodhan ASR request, no retries (a 429 raises RateLimited for the caller to wait on). Raises on a junk
+    transcript."""
     try:
         with path.open("rb") as f:
             res = requests.post(

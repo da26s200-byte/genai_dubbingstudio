@@ -1,3 +1,52 @@
+# What this file does, in plain English
+#
+# This file translates each merged segment's transcript into the target language using Bodhan's `indic-translate`
+# model (with `target_script="codemix"` for non-English targets so common English technical terms stay in English
+# while surrounding words use the native script). It packs multiple segments into numbered batches (`[1] ...`,
+# `[2] ...`), enforces a process-wide sliding-window rate limiter, splits oversized texts at natural punctuation,
+# bisects failed batches, and maps merged translations back onto individual `sub_chunks`.
+#
+# Why: sending up to `MAX_BATCH_CHUNKS` (30) segments / `MAX_BATCH_CHARS` (700 chars) in a single request stays well
+# under the gateway's strict ~16 requests/minute rate limit and lets the translation model see neighbouring lines
+# for context. Mapping the translated text back onto `sub_chunks` keeps sub-segment views and user edits aligned with
+# the underlying pause-split audio pieces.
+#
+# How the functions work and why:
+# - `translate_chunks`, `FatalTranslationError`, and `BatchError`: `translate_chunks` collects untranslated chunks
+#   with text (filtered by `only` when refreshing an edited segment). If `source == target`, it simply copies
+#   `chunk["text"]` into `chunk["translation"]` with zero API calls. Otherwise it splits any chunk longer than
+#   `MAX_BATCH_CHARS` into punctuation-bounded pieces via `_split_text`, packs them into batches via `_batches`,
+#   translates each batch via `_translate_batch`, reassembles piece translations into `chunk["translation"]` via
+#   `_assemble`, calls `map_sub_translations` on every chunk, and saves `chunks.json`.
+# - `_split_text`, `_cut_point`, and `_is_inner_dot`: When a merged chunk exceeds `MAX_BATCH_CHARS` (700 chars),
+#   `_split_text` repeatedly slices it at `_cut_point`: preferring the last sentence-ending mark (`SENTENCE_END`,
+#   including Indic dandas and Urdu full stops, while `_is_inner_dot` ignores decimal points like `3.5` and single
+#   initials like `A.`), else the last clause mark (`CLAUSE`), else the last space, keeping closing quotes/brackets
+#   (`CLOSERS`) attached to the left piece.
+# - `_batches`, `_translate_batch`, `_one_line`, `_parse`, and `_assemble`: `_batches` packs consecutive pieces up to
+#   `MAX_BATCH_CHARS` or `MAX_BATCH_CHUNKS`. `_translate_batch` formats multi-piece batches with `[i]` line markers
+#   (normalizing whitespace via `_one_line`), sends them via `_request`, and uses `_parse` to verify that every
+#   marker `1..n` came back exactly once and in order. If the response was truncated or markers were lost/duplicated
+#   (`BatchError`), `_translate_batch` recursively splits the batch in half and retries each half down to single
+#   items, so one problematic segment never ruins its neighbors. `_assemble` joins all pieces of each chunk back into
+#   `chunk["translation"]`.
+# - `_throttle`, `_request`, and `_save_raw`: Because the Bodhan gateway throttles bursts past 16 requests per 60 s,
+#   `_throttle` maintains a thread-safe `_sent` deque of monotonic timestamps and sleeps whenever `RATE_LIMIT` (15)
+#   requests have been sent within the last `RATE_WINDOW` (61 s). `_request` posts to `API_URL`, logs raw requests
+#   and responses to `translation_raw/` via `_save_raw` (without the API key), raises `FatalTranslationError` on 401
+#   or `unsupported_language`, raises `BatchError` on 413, and retries 429/5xx errors with exponential backoff or
+#   `Retry-After`.
+# - `map_sub_translations`, `_slices`, `_aligned_cuts`, `_aligner`, `_bounds`, `_snap`, `_ends_sentence`, and
+#   `_overflow`:
+#   When a merged chunk has multiple `sub_chunks`, `map_sub_translations` uses `_slices` to cut `translation`,
+#   `translation_original`, and `review.reviewed` into one slice per sub-chunk. If the chunk translation isn't just
+#   existing sub-chunk translations joined by spaces, `_aligned_cuts` builds an `_aligner` between the joined source
+#   text and the translated text: `_bounds` finds sentence boundaries in both texts, pairs source and target
+#   sentences proportionally, and maps character offsets within a sentence by relative position—using `_snap` to
+#   nudge the cut to the nearest space so words are never sliced in half. Finally, if a sub-chunk does not end a
+#   sentence (`_ends_sentence`), `_overflow` stores up to `OVERFLOW_CHARS` (50 chars) of the following translation
+#   slice in `translation_overflow` so the UI can show a dimmed preview of how the sentence continues.
+
 import json
 import re
 from bisect import bisect_right
@@ -36,9 +85,9 @@ MAX_BATCH_CHUNKS = 30
 MARKER = re.compile(r"^\s*\[(\d+)\]\s*(.*)$")
 
 # A chunk longer than MAX_BATCH_CHARS (after the post-ASR merge) is cut at punctuation and its pieces translated apart
-SENTENCE_END = set("।॥.?!۔؟᱾᱿꯫…")
+SENTENCE_END = set("।॥.?!۔؟᱾᱿꯫…")  # danda, double danda, Latin, Urdu, Ol Chiki, Meitei Mayek (also tts.py)
 CLAUSE = set(",;:،؛—–")
-CLOSERS = set("\"'”’)]")
+CLOSERS = set("\"'”’)]")  # quotes / brackets right after a mark stay with the left piece
 
 # Target languages accepted by the Bodhan translation API (bhb and bho are refused)
 LANGUAGES = {

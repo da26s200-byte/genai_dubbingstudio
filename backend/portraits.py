@@ -1,3 +1,37 @@
+# What this file does, in plain English
+#
+# This file creates a 128x128 square face avatar (`portraits/<speaker>.jpg` and `portraits/index.json`) for each
+# speaker right after diarization, using the visual face tracks and Light-ASD active-speaker scores in `faces.json`
+# (from `lipsync/faces.py`) together with the final speaker turns in `diarization.json`.
+#
+# Why: labels like "Speaker 1" and "Speaker 2" are hard for a user to tell apart. Showing the face of the person who
+# actually spoke makes it effortless to verify diarization, assign voices, or reassign lines. Speakers who never
+# clearly appear talking on camera (such as an off-screen narrator or voice-over) get no portrait rather than risking
+# a wrong face.
+#
+# How the functions work and why:
+# - `_smooth` and `_clear_pieces`: `_smooth` applies a 5-frame moving average to each track's Light-ASD scores (matching
+#   `prepass.smooth`). `_clear_pieces` slices every diarization turn at shot boundaries and finds pieces at least
+#   `CLEAR_MIN_S` (1.0 s) long where one eligible face track overlaps at least 25% of the piece, has a positive mean
+#   speaking score, leads the runner-up face by at least `CLEAR_LEAD` (1.0), and has at least `CLEAR_POSITIVE` (60%)
+#   of its frames scoring above 0.
+# - `match`: Sums the duration of clear pieces for each `(speaker, person)` pair and greedily assigns each speaker
+#   the `person` with the most clear speaking seconds (requiring at least `VOTE_MIN_S = 2.0 s`), enforcing a one-to-one
+#   mapping (`taken`) so two speakers are never given the same person's face.
+# - `_frames`, `_grab`, `_crop`, and `_sharpness`: Once a speaker is matched to a person's clear pieces, `_frames`
+#   collects up to `CANDIDATES` (6) candidate `(track, frame)` pairs—picking the midpoint frame and the largest-bbox
+#   frame from each piece, sorted largest-face-first. For each candidate, `_grab` extracts the exact video frame as
+#   an RGB image via `ffmpeg`, `_crop` cuts a square around the face box (padded by `PAD = 1.7` for hair and chin and
+#   shifted slightly upward by `LIFT = 0.06` so the eyes and forehead are centered) and resizes it to `SIZE` (128 px)
+#   with Lanczos resampling, and `_sharpness` computes the variance of the discrete Laplacian on the grayscale crop
+#   so blurry or motion-smeared frames are rejected in favor of the sharpest frame.
+# - `build`, `clear`, `load`, `path`, and `main`: `build` writes all crops and `index.json` into a temporary
+#   `portraits.tmp` directory and atomically renames it to `portraits` (recording `"error"` in `index.json` instead
+#   of raising if anything fails, so portrait generation never breaks diarization). `load` returns `{speaker: mtime}`
+#   so `studio._speakers` can append `?v=<mtime>` cache-busting query strings, `path` resolves `<speaker>.jpg` for
+#   `GET /v2/runs/{id}/speakers/{n}/face`, `clear` removes the folder, and `main` is a CLI entry point
+#   (`python -m backend.portraits`) to backfill portraits for existing runs in `storage/`.
+
 """Speaker portraits: a small square face crop per speaker, for the UI.
 
 Made right after diarization from faces.json (lipsync/faces.py: shots, face tracks, people, Light-ASD scores) and

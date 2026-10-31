@@ -1,10 +1,56 @@
+# What this file does, in plain English
+#
+# "Diarization" means working out WHO is speaking WHEN. This file takes the separated vocals track, labels every
+# stretch of speech with a speaker (`1..n`) using NVIDIA's `Nemotron-3-Diarization` model, cleans up artifacts,
+# detects speaker genders, applies visual active-speaker fixes from `lipsync/faces.py`, and provides the silence
+# and pause-splitting utilities that `cuts.py` uses to slice turns into ASR-sized pieces.
+#
+# How the functions work and why:
+# - `get_model` and `_run_model`: `get_model` lazily loads and caches the Hugging Face processor and
+#   `AutoModelForAudioFrameClassification` for `Nemotron-3-Diarization` (in `bfloat16` on GPU for speed and low
+#   VRAM). `_run_model` runs frame-level classification and extracts raw `(speaker, start, end)` segments where
+#   frame probabilities exceed `THRESHOLD = 0.5`.
+# - `diarize_vocals`: Downsamples `vocals.wav` to 16 kHz mono (`vocals_16k.wav`, which every downstream stage uses
+#   as the reference speech track) and runs `_run_model`. Because the neural model operates on normalized features,
+#   faint music bleed in the separated vocals stem can fool it into predicting speech; `diarize_vocals` therefore
+#   chains `_flatten` -> `_drop_silent` -> `_clean` -> `_relabel`, then calls `gender.classify_speakers` (catching
+#   errors so a missing gender model never aborts diarization) and writes `diarization.json`.
+# - `_flatten`, `_drop_silent`, `_clean`, and `_relabel`:
+#   - `_flatten`: Resolves overlapping speaker predictions so there is at most one speaker at any moment—nested
+#     segments are dropped and partial overlaps are split at their midpoint, because each dub segment needs a
+#     single speaker owner.
+#   - `_drop_silent`: Uses `_load_envelope` and `_silence_threshold` to drop any segment where fewer than
+#     `MIN_VOICED` (20%) of frames are above the silence floor, filtering out faint background bleed.
+#   - `_clean`: Drops blips shorter than `MIN_SEG` (0.3 s) and removes brief interjections (`< INTERJECTION = 0.5 s`)
+#     sandwiched between two turns of the same other speaker (like a quick "yeah" or cough) so they don't break a
+#     speaker's continuous sentence in two.
+#   - `_relabel`: Renumbers speakers `1..n` in order of first appearance so speaker IDs are deterministic and clean.
+# - `apply_faces`: Reads `faces.json` (produced by `lipsync/faces.py` using ArcFace + Light-ASD active speaker
+#   detection) and records its split/merge/relabel fixes under `diarization.json["asd"]`. When `ASD_APPLY` is True,
+#   it replaces the audio-only turns with the visually corrected turns (saving the originals in `turns_raw`) and
+#   re-runs `gender.classify_speakers` on the updated speaker assignments. Why: audio-only diarization can confuse
+#   two voices with similar pitch or drift during cross-talk, whereas seeing whose mouth is moving resolves it.
+# - Envelope & pause-splitting helpers (`_load_envelope`, `_quiet_runs`, `_silence_threshold`, `find_pauses`,
+#   `_quiet_point`, `_split`):
+#   `_load_envelope` computes a smoothed 20 ms (`FRAME_S`) RMS amplitude envelope. `_silence_threshold` sets the
+#   silence floor at `SILENCE_DB` (-30 dB) below the file's 95th-percentile level so it adapts to the recording's
+#   loudness. `_quiet_runs` finds contiguous silent frame ranges, and `find_pauses` returns all silences at least
+#   `MIN_PAUSE` (0.27 s) long. When a speech piece is still longer than the Bodhan ASR limit (`MAX_CHUNK`, 14.7 s
+#   plus `2 * PAD` = 15 s), `_split` recursively cuts it inside its middle `FALLBACK_WINDOW` (6 s)—preferring the
+#   longest natural pause there, or falling back to `_quiet_point` (the lowest `SUSTAIN`-averaged energy dip) so
+#   it never slices right through the middle of a loud syllable.
+
 import json
 import subprocess
-import wave
 from pathlib import Path
 
 import numpy as np
 import torch
+
+try:
+    from .dubbing import _read_wav
+except ImportError:
+    from dubbing import _read_wav
 
 MODEL_NAME = "nvidia/Nemotron-3-Diarization"
 THRESHOLD = 0.5  # speaker probability above which a 10 ms frame counts as that speaker talking
@@ -165,14 +211,6 @@ def _relabel(segs):
         ids.setdefault(label, len(ids) + 1)
         out.append((ids[label], start, end))
     return out
-
-
-def _read_wav(path: Path):
-    """Mono 16-bit PCM wav -> (float32 samples in [-1, 1], sample rate)."""
-    with wave.open(str(path), "rb") as w:
-        sr = w.getframerate()
-        data = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768
-    return data, sr
 
 
 def _load_envelope(path: Path):

@@ -1,3 +1,20 @@
+# What this file does, in plain English
+#
+# A standalone CLI helper script (`python backend/openrouter_credits.py`), not called by the pipeline. It checks how
+# much credit remains on the OpenRouter account and how much the configured API key has spent.
+#
+# Why: OpenRouter powers the LLM steps in the pipeline—cut checking and short-segment joining (`cuts.py`), transcript
+# cleanup (`asr.py`), translation review (`review.py`), and voice-sample sentence generation (`samples.py`). Running
+# this script lets you verify the account balance and key quota before starting a batch of runs.
+#
+# How the functions work and why:
+# - `get(path, key)`: Sends an authenticated `GET` request to `https://openrouter.ai/api/v1/<path>` and returns the
+#   response's `"data"` dictionary (or prints the HTTP/network error and returns `None`).
+# - `main()`: Loads the OpenRouter key via `review.api_key()` (reusing the exact same `OPENROUTER_API_KEY` /
+#   `bodhan.txt` lookup as the pipeline), calls `get("credits", key)` to print account-wide `total_credits`,
+#   `total_usage`, and remaining balance, and calls `get("key", key)` to print this specific key's `usage`, `limit`,
+#   `limit_remaining`, and free-tier status.
+
 """Prints the OpenRouter credit balance and this key's usage. Uses the same key as the translation check
 (env OPENROUTER_API_KEY, else the "openrouter:<key>" line in bodhan.txt).
 

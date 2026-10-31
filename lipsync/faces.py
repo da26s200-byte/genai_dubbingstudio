@@ -1,3 +1,51 @@
+# What this file does, in plain English
+#
+# This script runs during Stage 1 diarization (`lipsync/run.sh faces <run dir>`) to analyze the video alongside the
+# audio: it detects shot cuts, tracks every face, clusters face tracks into distinct people using ArcFace embeddings,
+# scores when each face's mouth is actively speaking using Light-ASD (`prepass.analyse`), and compares that visual
+# evidence against the audio-only diarization turns to produce speaker fixes (`split`, `merge`, `relabel`) and
+# `faces.json`.
+#
+# Why: audio-only diarization (`diarization.py`) can merge two people with similar-sounding voices into one speaker,
+# split one speaker across two labels when their tone changes, or misattribute a line during cross-talk. Looking at
+# whose mouth is actually moving on camera resolves those ambiguities, and saving `faces.json` during diarization
+# means both speaker portrait generation (`backend/portraits.py`) and the later lip-sync pre-pass (`lipsync/prepass.py`)
+# can reuse the face tracks and scores without re-scanning the video.
+#
+# How the functions work and why:
+# - `speaking_face(p, tracks)`: Checks whether a turn piece `p` (a diarization turn sliced at shot boundaries by
+#   `prepass.assign`) has one face that is *unambiguously* speaking. It requires the piece to be at least `FIX_MIN_S`
+#   (1.0 s) long, the top eligible face's mean Light-ASD score to be positive and ahead of the runner-up face (or 0)
+#   by at least `FIX_MARGIN` (1.0), and at least `FIX_POSITIVE` (60%) of its frames in the piece to score above 0.
+#   Only high-confidence visual pieces are allowed to vote on speaker fixes.
+# - `distinct(a, b, tracks)`: Decides whether two face-cluster identities `a` and `b` are definitely two different
+#   people—either because their face tracks appear on screen at the same time (overlapping frame spans), or because
+#   their average pairwise ArcFace cosine similarity is below `DISTINCT_SIM` (0.25). This prevents splitting one
+#   audio speaker into two just because lighting or camera angle caused `prepass.identities` to under-cluster one
+#   person into two clusters.
+# - `fix_speakers(turns, shots, tracks)`:
+#   1. Calls `prepass.assign(turns, shots, tracks)` to slice every audio turn at shot cuts and calls `speaking_face`
+#      on each piece to build time-ordered `units`.
+#   2. Sums clear-speaking seconds for every `(audio_speaker, person)` pair (`secs`). A `person` with at least
+#      `VOTE_MIN_S` (2.5 s) of clear speech for an audio speaker—and confirmed `distinct` from any person already
+#      assigned to that audio speaker—is added to `people[speaker]`.
+#   3. Assigns a final identity `u["key"]` to each unit:
+#      - **Relabel**: if a unit has a clear speaking face belonging to a `counted` person, it is assigned to
+#        `("person", u["person"])` even if the audio turn was labeled as someone else.
+#      - **Split**: if an audio speaker mapped to multiple distinct people (`len(mine) > 1`), any unit of that
+#        speaker without a clear face on screen is assigned to the person from the nearest preceding clear unit of
+#        that speaker (`before`), switching to the following clear unit (`after`) only if `after` is more than
+#        `AFTER_WEIGHT` (5x) closer in time.
+#      - **Merge**: if two different audio speakers map to the same `("person", p)` key, their turns naturally merge
+#        under that single person key.
+#   4. Absorbs tiny fragments `< MIN_SEG` (0.3 s) into their neighbor from the same turn, joins adjacent units with
+#      the same `key`, renumbers final speakers `1..n` in order of first appearance, and returns `(out_turns, fixes,
+#      speaker_map)`.
+# - `main()`: Sets the CUDA memory cap (`GPU_FRACTION`), tracks peak VRAM/RAM with `prepass.Peaks`, runs
+#   `prepass.probe` and `prepass.analyse` on the video and `vocals_16k.wav`, runs `fix_speakers`, and writes
+#   `faces.json` via `prepass.save_faces` for `backend/diarization.py` (`apply_faces`), `backend/portraits.py`, and
+#   `lipsync/prepass.py`.
+
 """Faces at diarization: who is on screen and talking, and the diarization fixes that suggests.
 
 Run with the LatentSync venv, through run.sh (RAM cap, free GPU):

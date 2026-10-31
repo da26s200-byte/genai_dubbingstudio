@@ -1,3 +1,58 @@
+# What this file does, in plain English
+#
+# This is the worker that actually generates the lip-synced video (`lipsync/run.sh worker <run dir>`). For every
+# speaking range in `lipsync/plan.json`, it cuts a fixed square head crop from `input.mp4` and the speaker's isolated
+# dubbed voice from `dub/*.wav`, runs LatentSync 1.5 (`STEPS = 10`, `GUIDANCE = 1.5`, DeepCache enabled) to synthesize
+# new mouth movements, gates every generated clip with SyncNet (`syncscore.py`) so bad clips are rejected rather than
+# degrading the video, and composites the kept clips back onto `dubbed.mp4` with feathered edges and 4-frame fades to
+# produce `lipsynced.mp4`.
+#
+# Why: in a dubbed video the actors' mouths still move to the original language. Cropping just the head region per
+# range (instead of feeding full frames to LatentSync), sharing a single face detector, memory-mapping the 5 GB UNet
+# checkpoint directly onto the GPU, and quality-gating every output clip with SyncNet keeps VRAM/RAM within budget and
+# guarantees that if LatentSync ever produces a blurry or out-of-sync mouth, that range cleanly falls back to the
+# original video.
+#
+# How the functions work and why:
+# - `speaker_tracks(run, chunks, n_samples)`: Reconstructs each speaker's isolated 16 kHz dubbed vocal track across
+#   the whole video timeline by reading each fitted unit `dub/<uid>.wav`, resampling it to `SR = 16000` with
+#   `resample_poly`, and placing it at the unit's start time. Feeding LatentSync only that speaker's clean dubbed
+#   voice (without background music or other speakers) gives the audio encoder clean lip-sync features.
+# - `crop_box(r, track, w, h)` and `write_crops(video, w, h, ranges, boxes, voices, clip_dir)`:
+#   - `crop_box` computes a single fixed square crop box `(x, y, side)` covering the union of the track's face boxes
+#     across range `r` plus `CROP_MARGIN` (1.2x median face size), and chooses an output resolution `size` (clamped
+#     to `CROP_MIN..CROP_MAX = 256..768`, at most `UPSCALE_MAX = 4x`, and rounded to a multiple of 16 for the VAE/UNet)
+#     so the face inside the crop is scaled near `FACE_TARGET` (220 px). Using a fixed box per range means pasting it
+#     back into the full frame requires zero per-frame warping.
+#   - `write_crops` decodes `input.mp4` in a single pass via `prepass.frames` and pipes each range's cropped frames
+#     into `ffmpeg` to write `<id>_in.mp4` (using `INTER_LANCZOS4` when upscaling and `INTER_AREA` when downscaling)
+#     alongside its 16 kHz audio slice `<id>.wav`.
+# - `load_latentsync(work)`: Initializes LatentSync 1.5 (`Audio2Feature` Whisper-tiny encoder, `AutoencoderKL` VAE,
+#   `UNet3DConditionModel`, `DDIMScheduler`, and `LipsyncPipeline`) with four critical memory/speed optimizations:
+#   1. Enables TF32 and cuDNN benchmark.
+#   2. Creates a single InsightFace `FaceDetector` with a 2 GB `ORT_GPU_LIMIT` arena and monkey-patches
+#      `image_processor.FaceDetector` so LatentSync's `ImageProcessor` reuses it instead of allocating a new ONNX
+#      session on every call.
+#   3. Instantiates `UNet3DConditionModel` directly on `cuda` in `float16` and loads `latentsync_unet.pt` with
+#      `mmap=True, weights_only=True`, avoiding holding both the 5 GB fp32 state dict and model in system RAM.
+#   4. Enables `DeepCacheSDHelper` (`cache_interval=3`) to accelerate the 10-step DDIM denoising loop.
+# - `Progress`: Writes `lipsync/progress.json` atomically via `.tmp` rename (at most once per second unless forced).
+#   `main` wraps `pipeline.decode_latents` with `counted` so progress and `eta_s` update after every 16-frame VAE
+#   decode batch inside a range, giving the UI smooth progress bars.
+# - `composite(run, ls_dir, kept, w, h)`: Builds an `ffmpeg` `-filter_complex_script` (`composite.txt`) that scales
+#   each kept clip `<id>.mp4` back to `b["side"]` with Lanczos, merges a grayscale alpha mask (`mask_<j>.png`) that
+#   feathers `FEATHER` (16 px) on interior edges (leaving frame borders sharp), fades alpha in and out over `FADE`
+#   (4 frames) so transitions are invisible, shifts timestamps with `setpts`, overlays onto `dubbed.mp4`, and copies
+#   both audio tracks (`Translated` default + `Original`) into `lipsynced.mp4`.
+# - `update_ranges(ls_dir, clip_dir, ranges, span, speakers)`: Used when a single segment was edited and refreshed
+#   (`--update t0,t1 --speakers ...`). It finds all ranges of the affected speakers that overlap `t0..t1` (widening
+#   the window until no old clip of theirs is cut mid-range), renames unaffected `kept` clips from the previous run
+#   to `keep<timestamp>_<id>.mp4` so they aren't overwritten by new range IDs, and returns `(todo, old)` so `main`
+#   only runs LatentSync on `todo` and composites `old + results`.
+# - `main()`: Orchestrates cropping, model loading, per-range LatentSync inference, SyncNet gating (`synced >=
+#   KEEP_MIN = 3.0` and `synced - before >= KEEP_GAIN = 1.5` via `syncscore.load_scorer` and `unsynced`), compositing,
+#   and writing `lipsync/clips.json`.
+
 """Lip-sync worker (phase 3 of lipsync_plan.md): LatentSync 1.5 on each speaking range of plan.json.
 
 Run with the LatentSync venv, through run.sh (RAM cap, free GPU):

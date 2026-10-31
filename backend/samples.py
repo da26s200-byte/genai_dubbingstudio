@@ -1,3 +1,28 @@
+# What this file does, in plain English
+#
+# This file generates and caches the short voice preview clips (`storage/voice_samples/<lang>/<voice>.wav` and
+# `storage/voice_samples/texts.json`) that the UI plays when a user clicks the preview button next to a voice option.
+#
+# Why: users need to hear how each voice sounds in their target language before paying to dub a full video. By having
+# Gemma (`google/gemma-4-26b-a4b-it`) write one natural ~100-character sample sentence per language in its native
+# script and synthesizing each voice reading that exact sentence on demand (and caching it on disk), every voice can
+# be compared apples-to-apples and each clip is only paid for once.
+#
+# How the functions work and why:
+# - `load_texts` and `text`: `load_texts` reads `storage/voice_samples/texts.json`. `text(lang)` serializes access
+#   with `_texts_lock`: if `lang` has no sample sentence yet, it calls `generate_text(lang)` and saves `texts.json`
+#   so concurrent preview requests for the same language never generate duplicate sentences.
+# - `generate_text`: Maps `lang` to its native script name via `asr.SCRIPTS` and `SCRIPT_NAMES` (e.g., Devanagari,
+#   Gurmukhi, Tamil script) and prompts `SAMPLE_MODEL` on OpenRouter (`SAMPLE_PROMPT`, reasoning disabled, JSON mode)
+#   to write one or two everyday sentences around `SAMPLE_CHARS` (100 chars) with no English words or transliteration,
+#   retrying transient errors with exponential backoff.
+# - `clip`: Validates `lang` (against `translate.LANGUAGES`) and `voice` (against `tts.ALL_VOICES`), acquires a
+#   per-`(lang, voice)` lock in `_clip_locks` so simultaneous clicks for the same voice only trigger one TTS call,
+#   and if `storage/voice_samples/<lang>/<voice>.wav` does not exist yet, calls `tts._synthesize` with `text(lang)`
+#   and writes the WAV file to disk.
+# - `build`: A CLI helper (`python -m backend.samples [lang ...]`) that pre-generates missing sample sentences and
+#   synthesizes the full matrix of `tts.preferred(lang)` voices across `BUILD_WORKERS` (4) threads.
+
 """Voice samples: one sentence per language, written by Gemma (SAMPLE_MODEL), read aloud by every voice, so the
 studio can play how a voice sounds in the target language before dubbing. Texts are kept in
 storage/voice_samples/texts.json and clips in storage/voice_samples/<lang>/<voice>.wav. A missing text or clip is

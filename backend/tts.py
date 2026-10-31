@@ -1,3 +1,45 @@
+# What this file does, in plain English
+#
+# "TTS" means text-to-speech. This file selects voices for each speaker and turns each translated segment into a
+# spoken WAV file (`tts/<id>.wav`) using Bodhan's `indic-speak` API.
+#
+# Why: a multi-speaker video needs distinct, natural-sounding voices that match each speaker's gender, with the
+# most prominent speakers getting the highest-quality voices first. Furthermore, because the TTS API degrades on
+# inputs longer than `MAX_TTS_CHARS` (200 chars), long translations must be split at punctuation boundaries,
+# synthesized separately, trimmed of edge silence, and joined back together with natural pauses.
+#
+# How the functions work and why:
+# - `preferred`, `options`, `by_talk_time`, `assign_voices`, and `suggest_voices`:
+#   - `preferred(lang)` returns the `(female, male)` voice lists for `lang` (falling back to `FALLBACK_LANG = "hi"`
+#     for English), ordered by ear-tested quality in `PREFERENCE` followed by `REST_ORDER` (`SHOWN_MAIN = 8` per
+#     gender for major languages, `SHOWN = 4` for others).
+#   - `options()` exposes `preferred`, `VOICES`, `FALLBACK_LANG`, and `STYLES` to the UI (`GET /tts-options`).
+#   - `by_talk_time(chunks)` ranks speakers by total spoken duration (summing `sub_chunks` so internal pauses don't
+#     inflate talk time), ensuring main speakers get first pick of the best voices.
+#   - `assign_voices(speakers, lang, chosen, genders)` preserves any user-chosen voices in `chosen`, then assigns
+#     each speaker of known gender (`"female"` or `"male"`) the best unused voice from `preferred(lang)` (cycling in
+#     order only after all voices of that gender are taken), and assigns remaining speakers alternating unused
+#     voices.
+#   - `suggest_voices` wraps `assign_voices` for the UI, returning `None` for any speaker whose detected gender in
+#     `gender.load_details` is `"unknown"` (and who hasn't been manually given a voice) so the UI prompts the user
+#     to pick one before dubbing.
+# - `synthesize_chunks` and `FatalTTSError`: Synthesizes `tts/<id>.wav` for each translated chunk. When `reuse=True`,
+#   it checks whether `tts/<id>.wav` already exists with the same `tts_voice`, `tts_style`, and `tts_text ==
+#   translation`—if so, it keeps the existing file so re-dubbing after changing one speaker's voice or retrying a
+#   partial failure doesn't re-bill unchanged segments. It records `tts_duration` via `_duration` and aborts early on
+#   401/402/403 (`FatalTTSError`).
+# - `_synthesize`, `_split`, `_split_point`, `_join`, `_trim_silence`, `_duration`, and `_request`:
+#   - `_synthesize` calls `_split` to break texts over `MAX_TTS_CHARS` (200 chars) into pieces. `_split_point`
+#     searches between `MIN_SPLIT_CHARS` (40) and `MAX_TTS_CHARS` for the rightmost sentence-ending mark
+#     (`SENTENCE_END`, skipping inner dots via `translate._is_inner_dot`), else the rightmost clause mark
+#     (`CLAUSE`), else the last space, tagging each split as `'sentence'`, `'clause'`, or `'word'`.
+#   - If there are multiple pieces, `_synthesize` requests each clip via `_request` (which retries 429/5xx errors
+#     and verifies the response starts with `RIFF`) and passes them to `_join`.
+#   - `_join` uses `_trim_silence` to trim trailing silence from the left clip and leading silence from the right
+#     clip down to `EDGE_PAD_S` (0.02 s, using a `SILENCE_DB = -35 dB` threshold below the 95th-percentile 10 ms
+#     frame RMS), and inserts exact silence gaps (`SENTENCE_PAUSE_S = 0.6 s`, `CLAUSE_PAUSE_S = 0.3 s`, or
+#     `WORD_PAUSE_S = 0.15 s`) so joined pieces flow naturally without awkward dead air or words colliding.
+
 import io
 import json
 import time
@@ -11,9 +53,11 @@ import requests
 try:
     from . import gender
     from .asr import BACKOFF, MAX_WAIT, RETRIES, RETRY_AFTER_MAX, api_key
+    from .translate import CLAUSE, CLOSERS, SENTENCE_END, _is_inner_dot
 except ImportError:
     import gender
     from asr import BACKOFF, MAX_WAIT, RETRIES, RETRY_AFTER_MAX, api_key
+    from translate import CLAUSE, CLOSERS, SENTENCE_END, _is_inner_dot
 
 API_URL = "https://api.bodhan.ai/v1/audio/speech"
 MODEL = "indic-speak"
@@ -25,9 +69,6 @@ MIN_SPLIT_CHARS = 40  # minimum left-piece length when searching backward for pu
 SENTENCE_PAUSE_S = 0.6  # silence inserted at sentence-ending punctuation splits
 CLAUSE_PAUSE_S = 0.3  # silence inserted at clause punctuation splits
 WORD_PAUSE_S = 0.15  # silence inserted at splits between words (every join gets at least this much)
-SENTENCE_END = set("।॥.?!۔؟᱾᱿꯫…")  # danda, double danda, Latin, Urdu, Ol Chiki, Meitei Mayek
-CLAUSE = set(",;:،؛—–")
-CLOSERS = set("\"'”’)]")  # quotes / brackets right after a mark stay with the left piece
 # Joining pieces: edge silence is always trimmed (as dubbing's cadence trim); then a fixed pause is put between
 # them, by the kind of split
 SILENCE_DB = -35.0  # frames this far below the clip's 95th-percentile RMS are silent
@@ -334,15 +375,6 @@ def _split_point(text) -> tuple[int, str]:
         if text[i].isspace() and text[:i].strip() and text[i:].strip():
             return i, "word"
     return MAX_TTS_CHARS, "word"
-
-
-def _is_inner_dot(text, i) -> bool:
-    """A "." that doesn't end a sentence: a decimal point (3.5), or after a lone Latin letter (an initial)."""
-    if text[i] != ".":
-        return False
-    if 0 < i < len(text) - 1 and text[i - 1].isdigit() and text[i + 1].isdigit():
-        return True
-    return i > 0 and text[i - 1].isascii() and text[i - 1].isalpha() and (i == 1 or not text[i - 2].isalpha())
 
 
 def _join(clips, kinds) -> bytes:

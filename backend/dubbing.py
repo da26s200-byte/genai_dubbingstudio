@@ -1,3 +1,71 @@
+# What this file does, in plain English
+#
+# This file takes the synthesized TTS clips (`tts/<id>.wav`) and fits each one to the timing, loudness, and pause
+# cadence of the original speaker, then mixes the fitted voices with the background audio (`bg_noise.wav`) and
+# non-speech vocal reactions to produce `dubbed_vocals.wav`, `dubbed_audio.wav`, and `dubbed.mp4`. It uses pure
+# signal processing and `ffmpeg`—no external APIs.
+#
+# Why: translated TTS audio rarely matches the duration or internal rhythm of the original speaker. If dropped in raw,
+# it would either run past its time slot and collide with the next segment or rush straight through moments where the
+# speaker on camera paused (for instance, while gesturing or writing on a board).
+#
+# How the functions work and why:
+# - `build_speed_dub`, `_fit_prepare`, `_fit_one`, `_dub_summary`, `refit_segments` and `remix`:
+#   - `_fit_prepare` loads a chunk's TTS clip, resamples it to `DUB_SR` (24 kHz) via `_ffmpeg_pcm` if needed, detects
+#     voiced frames via `_voiced`, trims leading and trailing silence down to `EDGE_PAD_S` (0.02 s), matches its
+#     loudness (`_level`, 95th-percentile 20 ms RMS) to the original speaker's slice of `vocals_16k.wav` clamped to
+#     `GAIN_RANGE` (0.25x–4.0x), and builds its cadence plan via `_cadence_plan`.
+#   - `build_speed_dub` prepares all chunks first, then checks the fastest `needed` speed across the run: if any
+#     segment needs more than `SPEED_FLOOR_FROM` (1.35x), it sets a run-wide `floor = SPEED_FLOOR` (1.1x) so briskly
+#     sped-up segments don't sound jarring next to 1.0x segments. It then fits each chunk via `_fit_one`, writes
+#     `dub/<id>.wav`, places it on the 24 kHz timeline at `chunk["start"]`, mixes/muxes via `_mix_and_mux`, and
+#     computes run statistics via `_dub_summary`.
+#   - `_fit_one` picks the chunk's playback speed `min(max(plan["needed"], floor), MAX_SPEED=1.65)` (exempting
+#     `slow` chunks that already fit at `<= 1.0x` from the 1.1x speed floor so deliberate speakers aren't rushed)
+#     and runs `_cadence_fill`.
+#   - `refit_segments` is called when a single segment is edited (`studio._refresh_step`): it re-runs `_fit_prepare`
+#     and `_fit_one` only for the edited segment IDs (and any multi-segment unit from legacy runs), rebuilds the
+#     timeline from the existing `dub/*.wav` files on disk (`remix`), and re-runs `_mix_and_mux`, returning the
+#     affected time `span` and `speakers` so lip-sync only updates that window.
+#   - `remix` alone (no fitting) is also called after a segment is deleted (`studio._remix_step`): the deleted
+#     chunk is gone from `chunks`, so its span is a gap and `_gap_mask` lets the original vocals play there.
+# - Cadence alignment (`_voiced`, `_frames`, `_cadence_pauses`, `_cadence_match`, `_cadence_plan`, `_cadence_fill`,
+#   `_pairable`, `_relaxed`, `_progress_diff`, `_matched_cap`, `_insert_silence`, `_fit_speed`, `_atempo_chain`):
+#   - `_voiced` computes 10 ms (`PAUSE_FRAME`) frame RMS, marks frames within `PAUSE_DB` (-35 dB) of the 95th
+#     percentile as voiced, bridges tiny unvoiced gaps `< MIN_SPEECH_BRIDGE_S` (50 ms, such as stop-consonant
+#     plosives), and erases isolated noise spikes `< MIN_NOISE_SPIKE_S` (40 ms).
+#   - `_cadence_pauses` finds all internal silences at least `min_s` (`0.20 s`) long and annotates each with its
+#     speech progress `p` (the fraction of voiced frames preceding that pause).
+#   - `_cadence_match` and `_pairable` pair each TTS pause `q` with an original speaker pause `o` when their speech
+#     progress differs by at most `PROGRESS_TOLERANCE` (0.12) and `q["dur"] >= MATCH_MIN_RATIO * o["dur"]` (0.4x).
+#     For `slow` segments (`c["slow"]`) that fit without speed-up, `_pairable` also enables a relaxed rule
+#     (`_relaxed`): original pauses `>= SLOW_ORIG_PAUSE_S` (1.0 s) can pair with shorter TTS comma pauses (`>= 0.4 *
+#     SLOW_MATCH_REF_MAX_S = 0.30 s`) within a tighter progress window (`SLOW_PAIR_TOLERANCE = 0.08`).
+#   - In `_cadence_plan`, if the TTS clip is longer than its slot (`span`), any unmatched TTS pause longer than
+#     `UNMATCHED_TTS_PAUSE_THRESH_S` (0.25 s) is shrunk down to `UNMATCHED_TTS_PAUSE_FLOOR_S` (0.15 s) before
+#     calculating `needed` speed (`_fit_speed`), saving unnecessary speech speed-up.
+#   - `_cadence_fill` time-stretches the audio block via ffmpeg's `atempo` filter (`_atempo_chain`, chaining stages
+#     within `[0.5, 2.0]`), keeps up to `ONSET_MAX_S` (0.40 s) of the original speaker's leading silence (`lead`),
+#     and uses dynamic programming (`best`) to pick a monotonic sequence of `(TTS pause, original pause)` anchors
+#     that maximizes aligned pause duration minus `SPEED_PENALTY` while keeping local speaking rate within
+#     `LOCAL_SPEED_MIN_RATIO..LOCAL_SPEED_MAX_RATIO` (`0.85..1.20`) of the segment's speed. Each anchor pause is
+#     grown (up to `_matched_cap`: `STRETCH_MAX = 1.5 s` and `2x` for normal pauses, or `SLOW_STRETCH_MAX = 3.0 s`
+#     with no `2x` cap for slow pauses) so speech after the pause resumes right when the original speaker's does.
+#     Any remaining time after the last anchor (`tail`) is distributed across trailing pauses via bisection (`grown`),
+#     and the silence samples are spliced into the middle of each pause via `_insert_silence`.
+# - Mixing, limiting & audio I/O (`_gap_mask`, `_limit`, `_mix_and_mux`, `_level`, `_runs`, `_ffmpeg_pcm`, `_decode`,
+#   `_read_wav`, `_write_wav`):
+#   - `_gap_mask` builds a 44.1 kHz mask that is `0.0` inside every chunk's `[cut_start - GAP_GUARD, cut_end +
+#     GAP_GUARD]` and `1.0` outside (faded over `GAP_FADE = 0.05 s`), so `_mix_and_mux` can blend the original
+#     `vocals.wav` back into the gaps between segments (`GAP_GAIN = 1.0`). That preserves non-speech vocal sounds
+#     between turns (laughter, breaths, reactions) without letting original words leak through when a dub clip ends
+#     early.
+#   - `_limit` is a look-ahead peak limiter at `OUT_SR` (44.1 kHz): it computes the per-sample gain needed to stay
+#     under `LIMIT_CEILING` (0.97), applies `minimum_filter1d` over `LIMIT_HOLD_S` (20 ms), and smooths over
+#     `LIMIT_SMOOTH_S` (10 ms) so combined dub + background peaks never clip or click.
+#   - `_mix_and_mux` writes `dubbed_vocals.wav`, `dubbed_audio.wav`, and muxes `dubbed.mp4` with the translated audio
+#     as default track 0 and the original audio preserved as track 1.
+
 import json
 import math
 import subprocess
@@ -282,23 +350,30 @@ def refit_segments(
         c["dub"] = dub
         spans.append((c["start"], c["start"] + dub["duration"]))
 
-    # the track again: every unit's audio at its first segment's start
+    return {
+        "ids": [c["id"] for c in redo],
+        "span": [round(min(a for a, _ in spans), 3), round(max(b for _, b in spans), 3)],
+        "speakers": sorted({c["speaker"] for c in redo}),
+        "summary": remix(jdir, chunks, video_path, ffmpeg_bin),
+    }
+
+
+def remix(jdir: Path, chunks: list[dict], video_path: Path | None, ffmpeg_bin: str) -> dict:
+    """The dub track rebuilt from dub/*.wav (every unit's clip at its first segment's start) and mixed again, with
+    no fitting: after refit_segments, or after a segment was deleted (studio), whose span then plays the original
+    vocals as any gap does (_gap_mask). Writes chunks.json. Returns the dub summary's counts."""
+    orig, orig_sr = _read_wav(jdir / "vocals_16k.wav")
     track = np.zeros(int(math.ceil(len(orig) / orig_sr * DUB_SR)) + 1, dtype=np.float32)
     for c in chunks:
         if not c.get("dub") or c["dub"]["unit"] != c["id"]:
             continue
-        y, _ = _read_wav(dub_dir / f"{c['id']:04d}.wav")
+        y, _ = _read_wav(jdir / "dub" / f"{c['id']:04d}.wav")
         at = min(int(round(float(c["start"]) * DUB_SR)), len(track))
         n = min(len(y), len(track) - at)
         track[at : at + n] += y[:n]
     _mix_and_mux(jdir, jdir, track, video_path, ffmpeg_bin, chunks)
     (jdir / "chunks.json").write_text(json.dumps(chunks, indent=2, ensure_ascii=False))
-    return {
-        "ids": [c["id"] for c in redo],
-        "span": [round(min(a for a, _ in spans), 3), round(max(b for _, b in spans), 3)],
-        "speakers": sorted({c["speaker"] for c in redo}),
-        "summary": _dub_summary(chunks),
-    }
+    return _dub_summary(chunks)
 
 
 def _frames(seconds):

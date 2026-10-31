@@ -1,4 +1,89 @@
 <!doctype html>
+<!--
+  What this file does, in plain English
+
+  Dubbing Studio (`ui/index.html`): the single-file frontend (HTML, Material 3 Expressive CSS, and vanilla JavaScript)
+  served by `backend/main.py` at `/`. Everything lives in this one file so there is no bundler or build step.
+
+  Why: AI dubbing stages (diarization, ASR, translation, TTS, cadence fit, lip-sync) each make occasional mistakes
+  that are much easier for a human to spot and fix when the video player, multi-speaker timeline, speaker cards, and
+  editable segment rows sit side by side and stay synchronized with the playhead.
+
+  How the JavaScript functions work and why they are structured this way:
+  - Theme, debug & formatting helpers (`isDark`, `speakerAvatar`, `readJson`, `fmt`, `fmtDate`, `portionText`,
+    `toast`, `esc`):
+    `speakerAvatar` renders a speaker's 128px face crop (`sp.face_url` from `backend/portraits.py`) with a corner
+    badge, or falls back to a numbered avatar if the speaker was never clearly seen talking on camera. `readJson`
+    parses API responses and turns HTTP errors into readable `Error` messages shown via `toast`. `fmt`, `fmtClock`,
+    and `parseClock` format and parse `m:ss.s` timestamps.
+  - Pipeline progress bar & sidebar run list (`stepStates`, `renderSteps`, `pillFor`, `setPill`, `refreshRuns`,
+    `markActiveRun`, `openRun`, `showRecord`, `poll`):
+    - `stepStates` and `renderSteps` drive the 4-stage top stepper (`Diarize` -> `Transcribe` -> `Translate` -> `Dub`),
+      marking completed, active, and failed stages.
+    - `refreshRuns` fetches `GET /v2/runs` to populate the left sidebar with past and active runs, using `pillFor` /
+      `setPill` to badge each run's status and `markActiveRun` to highlight the open one.
+    - `openRun` loads `GET /v2/runs/{id}` and calls `showRecord`. Whenever `rec.status` is in `RUNNING_STATUSES`,
+      `showRecord` schedules `poll(runId)` every 1.2 seconds; `showRecord` checks `rec.version` before re-rendering
+      so the DOM is only updated when the backend state actually changed.
+  - Upload & YouTube range selector (`showUploadView`, `pickFile`, `ytNote`, `cancelYt`, `ytSection`, `refreshYt`,
+    `slideYt`, `startYoutubeRun`, `selectedRange`, `refreshForm`):
+    - For local files, `pickFile` loads the video into a hidden `<video>` element to read its duration so the user can
+      optionally trim `rangeStart..rangeEnd` (`selectedRange`).
+    - For YouTube links, pasting a URL debounces a call to `POST /v2/youtube/info` (`backend/youtube.py`), then
+      `refreshYt` and `slideYt` drive a dual-thumb range slider (capped at `max_seconds = 60 min`) so the user can
+      pick the exact section to download. Clicking submit runs `POST /v2/youtube`, polls `GET /v2/youtube/{fetch_id}`
+      to show download progress, and hands the finished `fetch_id` to `startYoutubeRun` (`POST /v2/runs`).
+  - Video player & dual-audio switching (`extAudio`, `showVideo`, `syncDub`, `playDub`, `setAudioMode`,
+    `fileVersion`, `useDub`):
+    - Before lip-sync (or when viewing the original video with dubbed audio), `showVideo` loads `rec.input_url` into
+      `<video id="videoPlayer">` and `rec.dubbed_audio_url` into a separate `<audio id="dubAudio">` element
+      (`useDub`), appending `?v=` from `fileVersion` (`rec.refreshes`) so single-segment refreshes bypass the browser
+      cache.
+    - When `audioMode === 'dubbed'` (`setAudioMode`, `extAudio`), `videoPlayer` is muted and `playDub` / `syncDub`
+      lock `dubAudio.currentTime` and `playbackRate` to `videoPlayer` (correcting any drift > 80 ms) so the user can
+      toggle seamlessly between `"Dubbed"` and `"Original"` audio at the exact same frame without reloading the video.
+      Once `lipsync_video_url` exists, `showVideo` can also switch the video source itself to `lipsynced.mp4`.
+  - Stage action bar, voice picker & redo controls (`render`, `renderPrep`, `renderAction`, `translatedRow`,
+    `dubbedRow`, `lipsyncRow`, `lipsyncProgress`, `startLipsync`, `renderVoicePicker`, `sampleButton`, `startDub`,
+    `startRefit`, `stalePill`, `addRedo`, `addCheck`, `openPromptEditor`, `asrDoneRow`, `addError`, `fillTargets`,
+    `startStep`):
+    - `render` dispatches to `renderPrep` (while Stage 1 audio extraction/separation/diarization is running) or
+      renders the full studio view (`renderAction`, `renderTimeline`, `renderSegments`).
+    - `renderAction` builds the context-sensitive control panel for the current stage: live progress bars during
+      running steps, language selectors (`fillTargets`) and trigger buttons (`startStep`), translation review summaries
+      (`translatedRow`, `addCheck`) with `openPromptEditor` (`PUT /v2/runs/{id}/review-prompt` so users can customize
+      the Gemini review prompt), voice assignment dropdowns (`renderVoicePicker`, which blocks `startDub` via
+      `needPick` until any `"unknown"`-gender speaker is given a voice) with on-demand audio preview buttons
+      (`sampleButton`, playing `/tts-sample/{lang}/{voice}.wav`), speaking-style selector, `startRefit`
+      (`POST /v2/runs/{id}/refit`), `startLipsync` (`POST /v2/runs/{id}/lipsync` with live ETA from
+      `lipsyncProgress`), and `addRedo` / `stalePill` for re-running earlier stages when downstream outputs are stale.
+  - Interactive segment table, inline editing & single-segment refresh (`renderSegments`, `segState`, `fillText`,
+    `trState`, `fillTranslation`, `editButton`, `startEdit`, `fillEdit`, `refreshSegment`, `fillReview`, `dubState`,
+    `chunkSegs`, `chunkSlot`, `segSpeed`, `fillDub`, `fillSpeaker`, `setSegmentSpeaker`, `addSpeaker`,
+    `closeSpeakerDialog`):
+    - `renderSegments` builds (or updates in place by `data-seg-id` so an open inline editor isn't destroyed by a
+      background poll) one row per segment, showing the speaker selector (`fillSpeaker`), timestamp, source text
+      (`fillText`, including pause markers from `s.inner_pauses` and a `slow` badge when `s.slow` is true),
+      translation (`fillTranslation`), review issue tags and one-click undo/reapply (`fillReview`), and dub speed/slot
+      diagnostics (`fillDub`, `segSpeed`).
+    - Clicking the pencil button (`editButton`) opens `startEdit`, which replaces the text or translation span with a
+      `<textarea>` and saves via `PUT /v2/runs/{id}/segments/{seg}/text` or `.../translation`.
+    - The bin button next to a segment's time (`deleteButton`) deletes it after a confirm (`DELETE
+      /v2/runs/{id}/segments/{seg}`): its span keeps the original audio and video.
+    - Changing a segment's speaker dropdown triggers `setSegmentSpeaker` (`PUT .../speaker`), or opens the "+ New
+      speaker..." modal (`addSpeaker` / `closeSpeakerDialog`, calling `POST /v2/runs/{id}/speakers`).
+    - When any edit marks a segment `retranslate` or `refresh`, `fillEdit` shows an inline `"Refresh"` button that
+      calls `refreshSegment` (`POST /v2/runs/{id}/segments/{seg}/refresh`) to recompute only that segment's
+      translation, TTS, cadence fit, and lip-sync without redoing the rest of the run.
+  - Multi-speaker timeline, gender override & segment splitting (`timelineDuration`, `renderTimeline`, `genderSelect`,
+    `setGender`, `syncPlayhead`, `splitTarget`, `syncSplit`, `frame`):
+    - `renderTimeline` draws one horizontal lane per speaker with clickable segment blocks and a speaker card containing
+      their portrait (`speakerAvatar`), talk time, and `genderSelect` (`setGender` -> `POST /v2/runs/{id}/speakers/{n}/gender`).
+    - `frame` runs a `requestAnimationFrame` loop while the video is playing that calls `syncPlayhead` to move the
+      vertical playhead line across the timeline, highlights the currently playing segment row, and calls `syncSplit`
+      (`splitTarget`) to enable the `"Split segment at current time"` button (`POST /v2/runs/{id}/segments/split`)
+      whenever the playhead sits inside a diarized segment at least `0.2 s` from both edges.
+-->
 <html lang="en" data-scheme="citrus">
 <head>
 <meta charset="utf-8">
@@ -555,6 +640,13 @@
   .lane-seg:hover, .lane-seg.active { opacity: 1; transform: scaleY(1.25); }
   .playhead { position: absolute; top: -5px; bottom: -5px; width: 3px; background: var(--md-on-surface); border-radius: 3px; pointer-events: none; }
   .playhead-wrap { position: absolute; top: 0; bottom: 0; left: 198px; right: 0; pointer-events: none; }
+  .lane.unassigned .lane-label { color: var(--md-on-surface-variant); font-style: italic; }
+  .tl-actions { display: flex; align-items: center; gap: 10px; margin-top: 14px; }
+  .tl-actions .hint { margin: 0; color: var(--md-on-surface-variant); font-size: 0.8rem; }
+  .speaker-dialog { width: min(440px, calc(100% - 32px)); }
+  .speaker-dialog .field { display: grid; gap: 6px; margin: 0 0 14px; font-size: 0.86rem; font-weight: 600; }
+  .speaker-dialog .field-row { display: flex; gap: 8px; align-items: center; }
+  .speaker-dialog select { font: inherit; font-weight: 500; padding: 6px 8px; border-radius: 8px; flex: 1; }
 
   .panel { display: flex; flex-direction: column; }
   .panel-head { padding: 20px 20px 14px; display: grid; gap: 14px; }
@@ -671,6 +763,7 @@
   .edit-btn .msi { font-size: 16px; }
   .edit-btn:hover { opacity: 1; background: var(--md-surface-container-highest); }
   .seg-list.busy .edit-btn { display: none; }
+  .seg-del:hover { color: var(--md-error); }
   .seg-editor { display: grid; gap: 6px; }
   .seg-editor textarea {
     width: 100%; resize: vertical; min-height: 64px; padding: 8px 10px; border: none; outline: none; border-radius: var(--shape-s);
@@ -883,6 +976,10 @@
             <div class="card timeline" id="timelineCard" hidden>
               <div class="tl-head"><h3>Speakers</h3><span id="tlTime"></span></div>
               <div class="lanes" id="lanes"></div>
+              <div class="tl-actions">
+                <button type="button" class="btn small" id="splitBtn"><span class="msi">content_cut</span>Split segment at current time</button>
+                <span class="hint" id="splitHint"></span>
+              </div>
             </div>
           </div>
 
@@ -907,6 +1004,28 @@
     </main>
   </div>
   <div class="toast" id="toast" hidden></div>
+
+  <dialog id="speakerDialog" class="prompt-dialog speaker-dialog">
+    <form method="dialog" onsubmit="return false">
+      <h2>New speaker</h2>
+      <p class="hint" id="speakerHint"></p>
+      <label class="field">Gender
+        <select id="speakerGender">
+          <option value="" disabled selected>Choose…</option>
+          <option value="female">female</option>
+          <option value="male">male</option>
+        </select>
+      </label>
+      <label class="field">Voice
+        <span class="field-row" id="speakerVoiceRow"><select id="speakerVoice"></select></span>
+      </label>
+      <div class="dialog-actions">
+        <span class="spacer"></span>
+        <button type="button" class="btn" id="speakerCancel">Cancel</button>
+        <button type="button" class="btn primary" id="speakerSave" disabled>Add speaker</button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="promptDialog" class="prompt-dialog">
     <form method="dialog" onsubmit="return false">
@@ -1083,7 +1202,7 @@ function pillFor(r) {
   if (r.status === 'dubbing') return ['busy', 'Mixing dub', true];
   if (r.status === 'lipsync_queued') return ['busy', 'Waiting for GPU', true];
   if (r.status === 'lipsync_analysing' || r.status === 'lipsyncing') return ['busy', 'Lip-syncing', true];
-  if (r.status === 'refreshing') return ['busy', 'Updating a segment', true];
+  if (r.status === 'refreshing') return ['busy', r.refresh && r.refresh.deleted ? 'Removing a segment' : 'Updating a segment', true];
   if (r.stage === 'dubbed') return ['ok', r.lipsync ? 'Lip-synced' : 'Dubbed'];
   if (RUNNING.includes(r.status)) return ['busy', 'Processing', true];
   if (r.stage === 'translated') return ['ok', 'Translated'];
@@ -1152,6 +1271,7 @@ const previewVideo = $('previewVideo');
 const langSelect = $('langSelect');
 let targetLangs = [];  // [{code, name}] the translation API accepts
 let preferredVoices = {};  // {target lang: {female: [...], male: [...]}}, best first, from /tts-options
+let fallbackVoiceLang = 'hi';  // whose voices are offered while a run has no target language yet
 const rangeStart = $('rangeStart');
 const rangeEnd = $('rangeEnd');
 let pickedFile = null;
@@ -1176,6 +1296,7 @@ fetch('/tts-options')
   .then(readJson)
   .then(opts => {
     preferredVoices = opts.preferred || {};
+    fallbackVoiceLang = opts.fallback_lang || fallbackVoiceLang;
     if (current && current.stage) renderAction(current);
   })
   .catch(err => toast('Could not load voices: ' + err.message));
@@ -1836,16 +1957,22 @@ function renderAction(rec) {
   if (rec.status === 'refreshing') {
     const r = rec.refresh || {};
     const seg = rec.segments.find(s => s.id === r.segment);
+    const split = (r.segments || []).length > 1;  // the parts of a split segment
     const what = seg ? ` (${fmt(seg.start)}, speaker ${seg.speaker})` : '';
-    const label = { translating: 'Translating', synthesizing: 'Generating speech', dubbing: 'Fitting and mixing the dub' }[r.step] || 'Starting';
+    const label = {
+      transcribing: 'Transcribing', cleaning: 'Cleaning up the transcript', translating: 'Translating',
+      reviewing: 'Checking the translation', synthesizing: 'Generating speech', dubbing: 'Fitting and mixing the dub',
+    }[r.step] || 'Starting';
     box.innerHTML = asrDoneRow(rec, n) +
       (rec.stage === 'translated' || rec.stage === 'dubbed' ? translatedRow(rec) : '') +
       (rec.stage === 'dubbed' ? dubbedRow(rec) : '') +
-      `<div class="row"><strong>Updating the edited segment${what}</strong></div>` +
+      `<div class="row"><strong>${r.deleted ? 'Removing the deleted segment from the dub' : `Updating the ${split ? 'split segments' : 'edited segment'}${what}`}</strong></div>` +
       ((r.step || '').startsWith('lipsync')
         ? lipsyncProgress({ ...rec, status: r.step })
         : `<div class="row"><strong><span class="spin"></span> ${label}</strong></div>`) +
-      '<p class="hint">Only this segment is redone, fitted on its own; the rest of the run stays as it is.</p>';
+      (r.deleted
+        ? '<p class="hint">Its part plays the original audio and video; the rest of the dub stays as it is.</p>'
+        : `<p class="hint">Only ${split ? 'these segments are' : 'this segment is'} redone, fitted on ${split ? 'their' : 'its'} own; the rest of the run stays as it is.</p>`);
     return;
   }
   if (rec.stage === 'translated' || rec.stage === 'dubbed') {
@@ -1931,6 +2058,12 @@ function renderAction(rec) {
   label();
   sel.addEventListener('change', label);
   btn.addEventListener('click', () => startStep(btn, 'transcribe', sel.value));
+  const unassigned = rec.segments.filter(s => s.speaker == null).length;
+  if (unassigned) {
+    btn.disabled = true;
+    btn.title = 'Give every segment a speaker first';
+    box.querySelector('.hint').textContent += ` ${unassigned} segment(s) have no speaker yet: pick one for each.`;
+  }
   if (rec.status === 'error') addError(box, rec.error);
 }
 
@@ -2035,7 +2168,7 @@ async function startLipsync(btn) {
 // gender first), each best first
 function renderVoicePicker(el, rec) {
   const pref = preferredVoices[rec.target_language] || preferredVoices.hi || { female: [], male: [] };
-  for (const sp of rec.speakers) {
+  for (const sp of rec.speakers.filter(sp => sp.segments)) {  // an added speaker with no segment has nothing to dub
     const row = document.createElement('label');
     row.className = 'voice-row';
     row.style.setProperty('--c', color(sp.speaker));
@@ -2394,6 +2527,37 @@ function editButton(row, s, field) {
   return b;
 }
 
+// Deletes the segment (DELETE /v2/runs/{id}/segments/{seg}): its span keeps the original audio and video. In a dubbed
+// run the dub is mixed again (and the span lip-synced again), status "refreshing".
+function deleteButton(row) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'edit-btn seg-del';
+  b.title = 'Delete this segment: its part keeps the original audio and video';
+  b.innerHTML = '<span class="msi">delete</span>';
+  b.addEventListener('click', async e => {
+    e.stopPropagation();
+    if (!current || RUNNING.includes(current.status)) return;
+    const s = current.segments.find(x => x.id === Number(row.dataset.id));
+    if (!s) return;
+    const redo = current.stage === 'dubbed'
+      ? ` The dub is mixed again${current.lipsync ? ' and that part lip-synced again' : ''}.` : '';
+    if (!confirm(`Delete the segment at ${fmt(s.start)} – ${fmt(s.end)} (speaker ${s.speaker ?? '?'})? ` +
+      `That part keeps the original audio and video.${redo} This can't be undone.`)) return;
+    b.disabled = true;
+    try {
+      const res = await fetch(`/v2/runs/${current.run_id}/segments/${s.id}`, { method: 'DELETE' });
+      const rec = await readJson(res);
+      if (!res.ok) throw new Error(rec.detail || res.statusText);
+      showRecord(rec);
+    } catch (err) {
+      toast('Could not delete the segment: ' + err.message);
+      b.disabled = false;
+    }
+  });
+  return b;
+}
+
 // Swaps the text for a textarea; renderSegments leaves the field alone while row.dataset.editing is set
 function startEdit(row, field) {
   if (!current || RUNNING.includes(current.status)) return;
@@ -2472,17 +2636,20 @@ function fillEdit(row, s, rec) {
   if (s.translation_edited) tag('Translation edited');
   if (!s.refresh) return;
   const dubbed = rec.stage === 'dubbed';
-  tag(s.retranslate ? 'Not translated again yet' : 'Dub is out of date', 'warn');
-  const running = rec.status === 'refreshing' && rec.refresh && rec.refresh.segment === s.id;
+  const transcribe = s.text === null;  // a piece cut in two by a split (or whose ASR failed) has no transcript
+  tag(transcribe ? 'Not transcribed yet' : s.retranslate ? 'Not translated again yet' : dubbed ? 'Dub is out of date' : 'Not cleaned up yet', 'warn');
+  const running = rec.status === 'refreshing' && rec.refresh && (rec.refresh.segments || [rec.refresh.segment]).includes(s.id);
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = 'btn small';
-  const label = !dubbed ? 'Translate again' : s.retranslate ? 'Translate & dub again' : 'Dub again';
+  const label = transcribe ? (dubbed ? 'Transcribe & dub again' : 'Transcribe again')
+    : !dubbed ? (s.retranslate ? 'Translate again' : 'Clean up again')
+    : s.retranslate ? 'Translate & dub again' : 'Dub again';
   btn.innerHTML = running ? '<span class="spin"></span> Updating…' : `<span class="msi">refresh</span>${label}`;
   btn.disabled = RUNNING.includes(rec.status);
   btn.title = btn.disabled && !running
     ? 'Wait for the current step to finish'
-    : [s.retranslate && 'translation', dubbed && 'speech', dubbed && 'dub (fitted on its own)', dubbed && rec.lipsync && 'lip-sync']
+    : [transcribe && 'transcript', s.retranslate && 'translation', dubbed && 'speech', dubbed && 'dub (fitted on its own)', dubbed && rec.lipsync && 'lip-sync']
       .filter(Boolean).join(', ').replace(/^./, c => c.toUpperCase()) + ' of this segment only';
   btn.addEventListener('click', e => {
     e.stopPropagation();
@@ -2647,11 +2814,11 @@ function renderSegments(rec) {
       const li = document.createElement('li');
       li.className = 'seg';
       li.dataset.id = s.id;
-      li.style.setProperty('--c', color(s.speaker));
       li.innerHTML = '<div class="seg-top"><span class="spk"></span><span class="time"></span><span class="dur dbg"></span></div>' +
         '<div class="seg-text"></div><div class="seg-tr" hidden></div><div class="seg-review" hidden></div><div class="seg-dub" hidden></div>' +
         '<div class="seg-edit" hidden></div>';
       li.querySelector('.time').textContent = `${fmt(s.start)} – ${fmt(s.end)}`;
+      li.querySelector('.time').after(deleteButton(li));
       li.querySelector('.dur').textContent = `${(s.end - s.start).toFixed(1)} s` + (s.parts > 1 ? ` · ${s.parts} pieces merged` : '') +
         (s.slow ? ` · slow (${Math.round(s.pause_share * 100)}% pauses)` : '');
       if (s.inner_pauses && s.inner_pauses.length) {  // the cuts Gemma joined: where, the pause, and why
@@ -2723,39 +2890,119 @@ function renderSegments(rec) {
   });
 }
 
-// The segment's speaker: their face and a picker to give the segment to another of the run's speakers
+// A speaker's colour; grey for a segment with no speaker (the second part of a split)
+const speakerColor = s => s == null ? 'var(--md-outline)' : color(s);
+
+// The segment's speaker: their face and a picker to give the segment to another of the run's speakers, or to a
+// new one (the last option: asks for their gender and voice first)
 function fillSpeaker(row, s, rec) {
   const el = row.querySelector('.spk');
-  el.style.setProperty('--c', color(s.speaker));
+  row.style.setProperty('--c', speakerColor(s.speaker));
+  el.style.setProperty('--c', speakerColor(s.speaker));
   const sel = document.createElement('select');
   sel.className = 'spk-pick';
   sel.title = 'Give this segment to another speaker';
+  if (s.speaker == null) {
+    const none = new Option('No speaker', '');
+    none.disabled = true;
+    sel.add(none);
+  }
   for (const sp of rec.speakers) sel.add(new Option(`Speaker ${sp.speaker}`, sp.speaker));
-  sel.value = s.speaker;
+  sel.add(new Option('+ New speaker…', 'new'));
+  sel.value = s.speaker ?? '';
   sel.disabled = RUNNING.includes(rec.status);
   sel.addEventListener('click', e => e.stopPropagation());  // the row's click seeks the video
-  sel.addEventListener('change', () => setSegmentSpeaker(s.id, sel, s.speaker));
-  el.replaceChildren(speakerAvatar(rec.speakers.find(sp => sp.speaker === s.speaker) || { speaker: s.speaker }), sel);
+  sel.addEventListener('change', async () => {
+    if (sel.value !== 'new') return setSegmentSpeaker(s.id, sel, s.speaker);
+    const speaker = await addSpeaker(rec);
+    if (speaker == null) sel.value = s.speaker ?? '';
+    else setSegmentSpeaker(s.id, sel, s.speaker, speaker);
+  });
+  const avatar = s.speaker == null ? Object.assign(document.createElement('span'), { className: 'avatar', textContent: '?' })
+    : speakerAvatar(rec.speakers.find(sp => sp.speaker === s.speaker) || { speaker: s.speaker });
+  el.replaceChildren(avatar, sel);
 }
 
-async function setSegmentSpeaker(segId, sel, before) {
+async function setSegmentSpeaker(segId, sel, before, speaker = Number(sel.value)) {
   if (!current) return;
   sel.disabled = true;
   try {
     const res = await fetch(`/v2/runs/${current.run_id}/segments/${segId}/speaker`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ speaker: Number(sel.value) }),
+      body: JSON.stringify({ speaker }),
     });
     const rec = await readJson(res);
     if (!res.ok) throw new Error(rec.detail || res.statusText);
     showRecord(rec);
   } catch (err) {
     toast('Could not change the speaker: ' + err.message);
-    sel.value = before;
+    sel.value = before ?? '';
     sel.disabled = false;
   }
 }
+
+// --- new speaker: a dialog for their gender and voice, then POST /speakers; resolves to their number, or null if
+// cancelled or it failed ---
+
+const speakerDialog = $('speakerDialog');
+const speakerGender = $('speakerGender');
+const speakerVoice = $('speakerVoice');
+let speakerDone = null;  // resolves the open dialog's promise
+
+function addSpeaker(rec) {
+  const lang = rec.target_language || fallbackVoiceLang;
+  const pref = preferredVoices[lang] || preferredVoices.hi || { female: [], male: [] };
+  $('speakerHint').textContent = rec.target_language
+    ? `Voices for ${rec.target_language_name}. You can change the voice before dubbing.`
+    : 'No target language yet: the voices offered are the default ones. You can change the voice before dubbing.';
+  const fillVoices = () => {  // the chosen gender's voices, best first; automatic picks the best unused one
+    speakerVoice.innerHTML = '';
+    speakerVoice.add(new Option('Automatic', ''));
+    for (const v of pref[speakerGender.value] || []) speakerVoice.add(new Option(v, v));
+    speakerVoice.disabled = !speakerGender.value;
+    $('speakerSave').disabled = !speakerGender.value;
+  };
+  speakerGender.value = '';
+  speakerGender.onchange = fillVoices;
+  fillVoices();
+  const row = $('speakerVoiceRow');
+  row.replaceChildren(speakerVoice, sampleButton(speakerVoice, lang));
+  speakerDialog.showModal();
+  return new Promise(resolve => { speakerDone = resolve; });
+}
+
+function closeSpeakerDialog(speaker) {
+  samplePlayer.pause();
+  if (sampleBtn) sampleBtn.innerHTML = '<span class="msi">play_arrow</span>';
+  sampleBtn = null;
+  if (speakerDialog.open) speakerDialog.close();
+  const done = speakerDone;
+  speakerDone = null;
+  if (done) done(speaker);
+}
+
+$('speakerCancel').addEventListener('click', () => closeSpeakerDialog(null));
+speakerDialog.addEventListener('close', () => closeSpeakerDialog(null));  // Esc
+$('speakerSave').addEventListener('click', async () => {
+  if (!current) return closeSpeakerDialog(null);
+  const btn = $('speakerSave');
+  btn.disabled = true;
+  try {
+    const res = await fetch(`/v2/runs/${current.run_id}/speakers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ gender: speakerGender.value, voice: speakerVoice.value || null }),
+    });
+    const rec = await readJson(res);
+    if (!res.ok) throw new Error(rec.detail || res.statusText);
+    showRecord(rec);
+    closeSpeakerDialog(rec.added_speaker);
+  } catch (err) {
+    toast('Could not add the speaker: ' + err.message);
+    btn.disabled = false;
+  }
+});
 
 // --- speaker timeline: one lane per speaker, a playhead, click to seek ---
 
@@ -2770,17 +3017,20 @@ function renderTimeline(rec) {
   const dur = timelineDuration();
   const lanes = $('lanes');
   const genders = rec.speakers.map(sp => `${sp.gender}${sp.gender_manual}${sp.face_url}`).join();
-  const key = `${rec.run_id}|${rec.segments.map(s => s.speaker).join()}|${dur.toFixed(2)}|${genders}|${RUNNING.includes(rec.status)}`;
+  const segKey = rec.segments.map(s => `${s.id}:${s.speaker}:${s.start}`).join();
+  const key = `${rec.run_id}|${segKey}|${rec.speakers.map(sp => sp.speaker).join()}|${dur.toFixed(2)}|${genders}|${RUNNING.includes(rec.status)}`;
   if (lanes.dataset.key !== key && dur > 0) {
     lanes.dataset.key = key;
     lanes.innerHTML = '';
-    for (const sp of rec.speakers) {
+    // a lane per speaker, then one for the segments with no speaker (left by a split), if any
+    const unassigned = rec.segments.some(s => s.speaker == null) ? [{ speaker: null }] : [];
+    for (const sp of [...rec.speakers, ...unassigned]) {
       const lane = document.createElement('div');
-      lane.className = 'lane';
-      lane.style.setProperty('--c', color(sp.speaker));
-      lane.innerHTML = `<div class="lane-label">Speaker ${sp.speaker}</div><div class="lane-track"></div>`;
-      lane.querySelector('.lane-label').prepend(speakerAvatar(sp));
-      const gsel = genderSelect(rec, sp);
+      lane.className = sp.speaker == null ? 'lane unassigned' : 'lane';
+      lane.style.setProperty('--c', speakerColor(sp.speaker));
+      lane.innerHTML = `<div class="lane-label">${sp.speaker == null ? 'No speaker' : `Speaker ${sp.speaker}`}</div><div class="lane-track"></div>`;
+      if (sp.speaker != null) lane.querySelector('.lane-label').prepend(speakerAvatar(sp));
+      const gsel = sp.speaker != null && genderSelect(rec, sp);
       if (gsel) lane.querySelector('.lane-label').append(gsel);
       const track = lane.querySelector('.lane-track');
       for (const s of rec.segments.filter(s => s.speaker === sp.speaker)) {
@@ -2846,6 +3096,7 @@ function syncPlayhead() {
   if (head && dur > 0) head.style.left = `${Math.min(t / dur, 1) * 100}%`;
   if (head) head.style.visibility = t > 0 ? 'visible' : 'hidden';  // no line at 0:00
   $('tlTime').textContent = `${fmt(t)} / ${fmt(dur)}`;
+  syncSplit(t);
 
   if (!current || !current.stage) return;
   const idx = current.segments.findIndex(s => t >= s.start && t < s.end);
@@ -2861,6 +3112,55 @@ function syncPlayhead() {
   }
   activeIdx = idx;
 }
+
+// "Split segment at current time": needs a segment playing at the playhead (each part at least MIN_SPLIT_S long, as the
+// server's cuts.MIN_PIECE_S). Before transcribing, the second part gets no speaker; after, both keep it and are
+// transcribed, cleaned up, translated, checked, dubbed and lip-synced again on their own, at once.
+const MIN_SPLIT_S = 0.2;
+function splitTarget(t) {
+  return current && current.segments.find(s => t - s.start >= MIN_SPLIT_S && s.end - t >= MIN_SPLIT_S);
+}
+
+function syncSplit(t) {
+  const btn = $('splitBtn');
+  btn.parentElement.hidden = !current || !current.stage;
+  if (btn.parentElement.hidden) return;
+  const why = RUNNING.includes(current.status) ? 'Wait for the running step to finish'
+    : !splitTarget(t) ? 'Move the playhead inside a segment' : '';
+  btn.disabled = !!why || btn.dataset.busy === '1';
+  btn.title = why;
+  const stage = current.stage;
+  const redo = ['transcribed', stage !== 'transcribed' && 'translated and checked', stage === 'dubbed' && 'dubbed',
+    stage === 'dubbed' && current.lipsync && 'lip-synced'].filter(Boolean);
+  const after = redo.length > 1 ? `${redo.slice(0, -1).join(', ')} and ${redo[redo.length - 1]}` : redo[0];
+  $('splitHint').textContent = why || (stage === 'diarized'
+    ? 'The part after the playhead gets no speaker: pick one for it.'
+    : `Both parts keep the speaker and are ${after} again, on their own.`);
+}
+
+$('splitBtn').addEventListener('click', async () => {
+  const t = runVideo.currentTime || 0;
+  if (!current || !splitTarget(t)) return;
+  const btn = $('splitBtn');
+  btn.dataset.busy = '1';
+  btn.disabled = true;
+  runVideo.pause();
+  try {
+    const res = await fetch(`/v2/runs/${current.run_id}/segments/split`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ at: t }),
+    });
+    const rec = await readJson(res);
+    if (!res.ok) throw new Error(rec.detail || res.statusText);
+    showRecord(rec);
+  } catch (err) {
+    toast('Could not split the segment: ' + err.message);
+  } finally {
+    delete btn.dataset.busy;
+    syncSplit(runVideo.currentTime || 0);
+  }
+});
 
 runVideo.addEventListener('timeupdate', syncPlayhead);
 runVideo.addEventListener('seeked', syncPlayhead);

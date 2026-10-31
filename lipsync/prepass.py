@@ -1,3 +1,65 @@
+# What this file does, in plain English
+#
+# This is the first stage of lip-sync (`lipsync/run.sh prepass <run dir>`) and also provides the shared visual
+# analysis functions imported by `lipsync/faces.py`. It determines who is on screen, whose mouth is moving, which
+# face cluster corresponds to which diarized speaker, and builds `lipsync/plan.json`—the exact list of `(speaker,
+# track, f0..f1)` frame ranges that `lipsync/worker.py` will run LatentSync on.
+#
+# Why: LatentSync is GPU-heavy and requires a single, continuous, large-enough moving face crop per clip. Running it
+# blindly on the whole video would waste hours and corrupt non-speaking faces, tiny background faces, or static slide
+# images. By finding shots, face tracks, active-speaker scores, and speaker-to-person mappings first—and reusing
+# `faces.json` from Stage 1 diarization when available—the pre-pass restricts lip-sync to the exact shots and frames
+# where the active speaker's face is clearly tracked on screen (cut to <= 30 s chunks to bound VRAM/RAM).
+#
+# How the functions work and why:
+# - Video streaming & memory monitoring (`probe`, `frames`, `Peaks`):
+#   - `probe` parses width, height, and source FPS from `ffmpeg -i`.
+#   - `frames` streams raw BGR frames resampled to `FPS = 25` (the frame rate both Light-ASD and LatentSync require)
+#     from an `ffmpeg` pipe one frame at a time so full-resolution video frames are never held in RAM at once.
+#   - `Peaks` polls `/proc/self/status` (`RssAnon`) and `nvidia-smi` every 0.5 s in a daemon thread to record true
+#     peak RAM and VRAM (including ONNX Runtime's arena).
+# - Model loaders (`load_insightface`, `_ASD`):
+#   - `load_insightface` loads InsightFace's `buffalo_l` SCRFD face detector and ArcFace recognition model on CUDA
+#     with ONNX Runtime's arena capped at `ORT_GPU_LIMIT` (2 GB) and `kSameAsRequested` so it doesn't grab all VRAM.
+#   - `_ASD` loads the `Light-ASD` audio-visual active-speaker model and its `lossAV` head directly (bypassing the
+#     stock training wrapper that requires `pandas`). Its `score(patches, audio)` method extracts 13-dim MFCCs at
+#     100 Hz and 112x112 grayscale face patches at 25 fps, evaluates windows of `ASD_DURATIONS` (`1..6 s`), and
+#     averages the per-frame speaking logits across window sizes (matching Light-ASD's Columbia evaluation protocol).
+# - Two-pass visual analysis (`detect`, `track`, `iou`, `patches_and_embeddings`, `asd_patch`, `identities`,
+#   `analyse`, `smooth`, `save_faces`, `load_faces`):
+#   - `detect` (Pass 1 over `frames`): runs PySceneDetect's `ContentDetector` on downscaled 320px-wide frames to find
+#     shot cuts, and runs SCRFD face detection on every `DET_EVERY`-th (2nd) frame plus the first frame of every shot,
+#     keeping faces with score `>= DET_SCORE` (0.5) and height `>= DET_MIN` (20 px).
+#   - `track`: links detections within the same shot into continuous face tracks by greedy `iou` (`>= TRACK_IOU =
+#     0.5`) across gaps of up to `TRACK_GAP` (10 frames), drops tracks shorter than `MIN_TRACK` (12 frames), linearly
+#     interpolates boxes across uninspected frames, and median-filters `(cx, cy, s)` over 13 frames (`smooth`) so the
+#     crop box doesn't jitter.
+#   - `patches_and_embeddings` (Pass 2 over `frames`): extracts a 112x112 grayscale `asd_patch` for every frame of
+#     every track and computes an aligned ArcFace embedding every `EMBED_EVERY` (25) frames. It also measures frame-to-
+#     frame patch difference (`motion`) to flag still photos/avatars (`static = motion < STATIC_DIFF = 1.0`) and marks
+#     a track `eligible` only if it is moving (`not static`) and at least `MIN_FACE` (40 px) tall.
+#   - `identities`: clusters tracks into distinct people (`person = 0..P-1`) using average-linkage agglomerative
+#     clustering on mean ArcFace embeddings above cosine similarity `SAME_PERSON` (0.35), with a hard constraint
+#     (`together`) that two tracks overlapping in time can never be merged into the same person.
+#   - `analyse` runs the full pipeline above and scores every track with `_ASD.score` + `smooth`. `save_faces` and
+#     `load_faces` serialize/deserialize `faces.json` so `main()` can skip `analyse` when `faces.json` already exists
+#     from diarization.
+# - Speaker-to-person matching & range building (`assign`, `speaking_ranges`, `merge_intervals`, `debug_video`,
+#   `timeline`, `main`):
+#   - `assign`: cuts each diarization turn at shot boundaries into `pieces` and checks eligible tracks covering >= 25%
+#     of the piece. If the top face scores `>= ASD_MIN` (0.0) and leads the next face by `>= ASD_MARGIN` (0.5), the
+#     piece is labeled `method="asd"`. Those high-confidence pieces vote (by duration) for `(speaker, person)` pairs
+#     to establish a one-to-one `person_of[speaker]` map. Unsure pieces then fall back to `person_of[speaker]` if
+#     that person's eligible face is on screen (`method="person"`), while conflicting ASD picks are dropped
+#     (`method="conflict"`).
+#   - `speaking_ranges`: for each speaker, takes the union of their original segment spans `(start, end)` and the
+#     actual time spans where their fitted dub audio plays (`ps..ps + duration`), pads each by `RANGE_PAD` (0.2 s),
+#     merges intervals closer than `RANGE_JOIN` (1.0 s) via `merge_intervals`, clips them to shot boundaries and the
+#     speaker's tracked face frame span `qa..qb`, drops ranges shorter than `RANGE_MIN` (0.5 s), and splits any range
+#     longer than `CHUNK_MAX` (30 s) into equal parts so LatentSync never runs out of memory.
+#   - `debug_video` and `timeline` (enabled with `--debug`) render an annotated MP4 and a Matplotlib timeline plot,
+#     and `main` orchestrates the pass and writes `lipsync/plan.json`.
+
 """Lip-sync pre-pass: who is on screen and who is talking (phase 2 of lipsync_plan.md).
 
 Run with the LatentSync venv, through run.sh (RAM cap, free GPU):
