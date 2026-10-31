@@ -126,7 +126,7 @@ def _read_info(jdir: Path) -> dict | None:
     return None
 
 
-MERGED_KEYS = {"id", "speaker", "start", "end", "cut_start", "cut_end", "text", "text_raw", "punctuated", "error", "sub_chunks"}
+MERGED_KEYS = {"id", "speaker", "start", "end", "cut_start", "cut_end", "text", "text_raw", "punctuated", "error", "sub_chunks", "wps", "pause_share", "slow"}
 
 
 def _segments(chunks: list[dict]) -> list[dict]:
@@ -146,6 +146,9 @@ def _segments(chunks: list[dict]) -> list[dict]:
             "text": c.get("text"),
             "error": c.get("error"),
             "parts": len(subs),
+            "wps": c.get("wps"),
+            "pause_share": c.get("pause_share"),
+            "slow": bool(c.get("slow")),
             "inner_pauses": [
                 {"at": a["end"], "duration": round(b["start"] - a["end"], 3), "reason": a.get("short_reason") or a.get("cut_reason")}
                 for a, b in zip(subs, subs[1:])
@@ -1010,7 +1013,7 @@ def _asr_step(run_id: str, jdir: Path, info: dict, target: str | None, redo: boo
             info["language"] = language
         for c in chunks:
             c["text"] = None
-            for k in ("error", "text_raw", "punctuated", "text_edited", "retranslate", "refresh"):
+            for k in ("error", "text_raw", "punctuated", "text_edited", "retranslate", "refresh", "wps", "pause_share", "pause_after", "slow"):
                 c.pop(k, None)
         _mark_stale(info, chunks, "translation", "dub", "lipsync")
         _save_info(jdir, info)

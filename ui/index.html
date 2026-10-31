@@ -2152,40 +2152,48 @@ function stalePill(rec, what) {
     : '';
 }
 
-// Redo a finished stage. The results after it are kept, marked outdated, until those stages are run again.
+// Redo from a language to a language, in one go. The source language unchanged and a target picked: only the
+// translation (and its check) is redone; otherwise every segment is transcribed again, then translated if a target
+// is picked. The results after it are kept, marked outdated, until those stages are run again.
 let redoOpen = false;
 function addRedo(box, rec) {
   const translated = rec.stage === 'translated' || rec.stage === 'dubbed';
   box.insertAdjacentHTML('beforeend', `
     <details class="redo">
-      <summary>Redo a stage</summary>
+      <summary>Redo</summary>
       <div class="row">
-        <label class="pick">Transcribe in <select id="redoLang"></select></label>
-        <button type="button" class="btn" id="redoAsrBtn">Redo transcription</button>
+        <label class="pick">From <select id="redoLang"></select></label>
+        <label class="pick">To <select id="redoTarget"></select></label>
+        <button type="button" class="btn" id="redoBtn">Redo</button>
       </div>
-      <p class="hint">Sends every segment to speech-to-text again.${translated ? ' The translation, dub and lip-sync are kept, marked outdated until you redo them.' : ''}</p>
-      ${translated ? `
-      <div class="row">
-        <label class="pick">Translate to <select id="redoTarget"></select></label>
-        <button type="button" class="btn" id="redoTrBtn">Redo translation</button>
-      </div>
-      <p class="hint">Translates and checks every segment again.${rec.stage === 'dubbed' ? ' The dub and lip-sync are kept, marked outdated.' : ''} To redo the dub or the lip-sync, use their buttons above.</p>` : ''}
+      <p class="hint" id="redoHint"></p>
     </details>`);
   const det = box.querySelector('details.redo');
   det.open = redoOpen;
   det.addEventListener('toggle', () => { redoOpen = det.open; });
-  const lang = $('redoLang');
+  const lang = $('redoLang'), target = $('redoTarget');
   for (const o of langSelect.options) if (o.value) lang.add(new Option(o.textContent, o.value));
   lang.value = rec.language;
-  $('redoAsrBtn').addEventListener('click', () => {
-    if (!confirm('Transcribe every segment again? This sends them all to the speech-to-text API.')) return;
-    startStep($('redoAsrBtn'), 'transcribe', null, { redo: true, language: lang.value });
-  });
-  if (!translated) return;
-  fillTargets($('redoTarget'), rec, false);
-  $('redoTrBtn').addEventListener('click', () => {
-    if (!confirm('Translate and check every segment again?')) return;
-    startStep($('redoTrBtn'), 'translate', $('redoTarget').value, { redo: true });
+  fillTargets(target, rec, true);
+  if (!translated) target.value = '';
+  const asr = () => lang.value !== rec.language || !target.value;  // a translation-only redo needs a target
+  const hint = () => {
+    $('redoHint').textContent = (asr()
+      ? 'Sends every segment to speech-to-text again' + (target.value ? ', then translates and checks it.' : '.')
+      : 'Translates and checks every segment again (the transcript is kept).')
+      + (translated ? ' What came after is kept, marked outdated until you redo it.' : '');
+  };
+  lang.addEventListener('change', hint);
+  target.addEventListener('change', hint);
+  hint();
+  $('redoBtn').addEventListener('click', () => {
+    if (asr()) {
+      if (!confirm('Transcribe every segment again' + (target.value ? ' and translate it' : '') + '? This sends them all to the speech-to-text API.')) return;
+      startStep($('redoBtn'), 'transcribe', target.value || null, { redo: true, language: lang.value });
+    } else {
+      if (!confirm('Translate and check every segment again?')) return;
+      startStep($('redoBtn'), 'translate', target.value, { redo: true });
+    }
   });
 }
 
@@ -2612,6 +2620,7 @@ function fillDub(row, s, rec, state) {
     }
     if (s.dub && s.dub.matched_pauses != null) {  // cadence: pauses aligned to the speaker's, TTS edges trimmed
       if (s.dub.matched_pauses > 0) dbg(`${s.dub.matched_pauses} pause(s) aligned`);
+      if (s.dub.relaxed_pairs > 0) dbg(`${s.dub.relaxed_pairs} by the slow rule, up to +${s.dub.max_pause_added.toFixed(2)} s`);
       if (s.dub.compressed > 0.05) dbg(`pauses −${s.dub.compressed.toFixed(2)} s`);
       if (s.dub.trimmed > 0.05) dbg(`trimmed ${s.dub.trimmed.toFixed(2)} s`);
       if (s.dub.max_stretch_speed != null && s.dub.max_stretch_speed - s.dub.min_stretch_speed > 0.005) {  // cadence-fine
@@ -2643,7 +2652,8 @@ function renderSegments(rec) {
         '<div class="seg-text"></div><div class="seg-tr" hidden></div><div class="seg-review" hidden></div><div class="seg-dub" hidden></div>' +
         '<div class="seg-edit" hidden></div>';
       li.querySelector('.time').textContent = `${fmt(s.start)} – ${fmt(s.end)}`;
-      li.querySelector('.dur').textContent = `${(s.end - s.start).toFixed(1)} s` + (s.parts > 1 ? ` · ${s.parts} pieces merged` : '');
+      li.querySelector('.dur').textContent = `${(s.end - s.start).toFixed(1)} s` + (s.parts > 1 ? ` · ${s.parts} pieces merged` : '') +
+        (s.slow ? ` · slow (${Math.round(s.pause_share * 100)}% pauses)` : '');
       if (s.inner_pauses && s.inner_pauses.length) {  // the cuts Gemma joined: where, the pause, and why
         li.querySelector('.dur').title = s.inner_pauses.map(p =>
           `merged cut at ${fmt(p.at)}: ${p.duration.toFixed(2)} s pause${p.reason ? ` · ${p.reason}` : ''}`).join('\n');

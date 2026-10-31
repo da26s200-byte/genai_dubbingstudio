@@ -61,6 +61,8 @@ Check every editable segment for these issues:
   needed, the neighbouring segment of the same speaker, moving words between them so each reads naturally
   in order. Never move words between different speakers or into a non-editable segment.
 - punctuation: missing, wrong or excessive punctuation that would make the speech pause in the wrong place.
+  Segments with slow=true intentionally have extra commas and sentence breaks so the dub pauses with a slow
+  speaker: keep those stopping points in the translation (only fix a mark that breaks a tight two-word unit).
 - wrong_gender: where the speaker talks about themselves (I, me, my, we when it plainly means the speaker),
   the gendered forms in {target} (verb endings, adjectives, participles, self-references) must match the
   segment's gender, e.g. in Hindi a female speaker says "main ja rahi hoon", a male "main ja raha hoon".
@@ -260,6 +262,7 @@ def _messages(window, ctx):
                 "chars": len(c["translation"]),
                 "max_chars": max_chars(c, ctx["lang"]),
                 "editable": c["id"] in editable,
+                "slow": bool(c.get("slow")),
             }
         )
     return [

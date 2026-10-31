@@ -4,7 +4,8 @@ How a video becomes a dubbed (and optionally lip-synced) video in the studio. Th
 the pipeline: **any change to a stage, its order, its models, its key constants, its files on disk, its run.json /
 chunks.json fields or its endpoints must be reflected here in the same change** (see CLAUDE.md).
 
-Code: [backend/](backend/) (FastAPI app, `uvicorn backend.main:app`, port 8000, started by `run_app.sh`),
+Code: [backend/](backend/) (FastAPI app, `uvicorn backend.main:app`, port 8000, started by `run_app.sh`, which pins the backend to the GPU with the most free memory at each (re)start via
+`CUDA_VISIBLE_DEVICES` unless it is already set),
 [lipsync/](lipsync/) (GPU subprocesses in the LatentSync venv), UI in [ui/index.html](ui/index.html).
 
 ## Overview
@@ -97,17 +98,27 @@ Checks the Bodhan ASR key up front.
    `sub_chunks`. The UI's segment rows are only updated here: during ASR and the cut checks it gets the progress
    counts (`asr_done`) but not the unmerged pieces' texts. On a re-run, `_merge_again` carries over the earlier merged chunks' translation/dub and marks
    changed ones `retranslate`/`refresh`.
+   **Slow speech** (`asr.mark_slow`, at the end of every merge), from pauses, not word rate (which depends on the
+   language): a merged chunk gets `pause_share` (silence between its pieces / span), `wps` (logged only) and
+   `slow` = span ≥ `SLOW_MIN_SPAN_S=6` s, a pause between pieces ≥ `SLOW_PAUSE_S=1.0` s and `pause_share` ≥
+   `SLOW_PAUSE_SHARE=0.2`. Each piece gets `wps`, `pause_after` and `slow` (its chunk is slow and the pause after
+   it ≥ `SLOW_PAUSE_S`). A slow chunk changes the clean-up prompt, the check and the fit (below). Thresholds were
+   set on English runs only.
 5. **Clean-up** (`asr.punctuate_chunks`, OpenRouter `google/gemini-3.5-flash-lite`, no `reasoning` field sent
    (`{"enabled": false}` is refused), `PUNCT_MAX_TOKENS=16000`, JSON mode;
    `PUNCT_WINDOW=25` chunks/request + `PUNCT_CONTEXT=2` read-only neighbours each side; the run's `name` (video
-   title) is sent as the topic). One call does: misheard words (sound-alike words, misspelt/split terms, names,
+   title) is sent as the topic). An editable slow chunk is also sent with `slow` and `parts` (each piece's text,
+   `pause_after_s`, `slow`); the prompt asks for a stopping point only after a slow piece: a comma where a written
+   one could stand (none after an article, preposition, auxiliary, conjunction or inside a noun phrase), or a
+   sentence end between two complete clauses; elsewhere it punctuates as usual. One call does: misheard words (sound-alike words, misspelt/split terms, names,
    numbers, wrong script), punctuation and broken
    contractions (numbers and symbols kept as spoken words), and removal of hesitations, stutters and filler tics. No rephrasing or grammar fixes. `text_raw`
    keeps the text before. A reply is dropped (`_light_edit`, word diff ignoring case and punctuation) if it keeps
    under half the words of a chunk of more than 6, or adds more than `max(PUNCT_MIN_NEW=3, PUNCT_MAX_NEW=0.3 ×
    words)` new words. Chunks done get `punctuated` (a retry only sends the rest); `text_edited` chunks are skipped.
    An already translated chunk whose text changed gets `retranslate` + `refresh`. Failure is non-fatal. Stats in
-   `info["punctuation"]` (`model`, `changed`, `dropped`, `failed`, `requests`, `attempts`, or `error`). Raw in
+   `info["punctuation"]` (`model`, `changed`, `dropped`, `failed`, `requests`, `attempts`, `slow_chunks`,
+   `slow_sub_chunks`, or `error`). Raw in
    `punctuate_raw/`.
 6. `_split_punctuated` gives each sub-chunk its share of the cleaned words.
 
@@ -126,7 +137,7 @@ copied, no requests, no check.
 2. **Check** ([backend/review.py](backend/review.py) `review_chunks`, OpenRouter `google/gemini-3.5-flash-lite`,
    25 per window + 2 context): flags/rewrites `too_long` (vs. slot at `TARGET_SPEED=1.4` and ~14 chars/s),
    `punctuation`, `broken_meaning`, `mistranslation`, `too_literal`, `untranslated`, `wrong_gender` (speaker
-   gender is sent). Edits applied at once; `translation_original` keeps the pre-check text (undoable).
+   gender is sent; `slow` is sent too, and the prompt keeps the extra stopping points of slow segments). Edits applied at once; `translation_original` keeps the pre-check text (undoable).
    User-edited segments are skipped. The system prompt can be overridden per run
    (`PUT /v2/runs/{id}/review-prompt`, `{source}`/`{target}` placeholders). `POST /v2/runs/{id}/review` retries
    or (`redo`) resets and redoes it. Failure leaves translations as they were (`info["review"].error`).
@@ -152,7 +163,17 @@ Pending `retranslate` chunks are translated first.
    its slot (never slowed, ≤ `MAX_SPEED=1.65`; floor `SPEED_FLOOR=1.1` for all if any needs >
    `SPEED_FLOOR_FROM=1.35`), via ffmpeg `atempo`. **Cadence**: TTS pauses paired with the original's by speech
    progress (DP over anchors, `_cadence_fill`) and stretched so speech resumes where the speaker's does;
-   unmatched TTS pauses shrunk when a speed-up is needed; up to 0.4 s of original onset kept. Clips →
+   unmatched TTS pauses shrunk when a speed-up is needed; up to 0.4 s of original onset kept. A matched non-boundary
+   pause grows to at most `min(max(x, y) + 0.3, STRETCH_MAX=1.5, max(x + 0.3, 2x))`; pairing needs the TTS pause ≥
+   `MATCH_MIN_RATIO=0.4` × the original's; tail pauses left unmatched take `UNMATCHED_STRETCH_WEIGHT=0.05` up to
+   `UNMATCHED_STRETCH_MAX_S=0.30`. **Slow chunks** (`c["slow"]`) whose TTS already fits the slot (one that needs a
+   speed-up is fitted with the normal rules): no speed floor; only original pauses ≥ `SLOW_ORIG_PAUSE_S=1.0` get
+   the slow rules: they also pair with a TTS pause ≥ `MATCH_MIN_RATIO` × `SLOW_MATCH_REF_MAX_S=0.75` if within
+   `SLOW_PAIR_TOLERANCE=0.08` in progress, and their matched pause grows to `min(max(x, y) + 0.3,
+   SLOW_STRETCH_MAX=3.0)` (no 2x cap); unmatched tail pauses take `SLOW_UNMATCHED_STRETCH_WEIGHT=0.25` up to
+   `SLOW_UNMATCHED_STRETCH_MAX_S=1.20`; all pauses together grow by at most the original's total pause time in the
+   chunk. `chunk["dub"]` adds `slow`, `relaxed_pairs` (pairs only the slow rule allowed) and `max_pause_added`;
+   `info["dub"]` adds `slow_fitted`, `relaxed_pairs`, `max_pause_added`. Clips →
    `dub/<id>.wav` at 24 kHz, placed at chunk start. `chunk["dub"]` records slot, speed, gain, matched pauses, …
 4. **Mix** (`_mix_and_mux`): dub track → 44.1 kHz stereo + `bg_noise.wav` + original vocals in the gaps between
    segments (`GAP_GAIN`, guarded/faded) → look-ahead limiter (0.97) → `dubbed_vocals.wav`, `dubbed_audio.wav`,
@@ -165,7 +186,8 @@ Pending `retranslate` chunks are translated first.
 ## Stage 5 — lip-sync (`_lipsync_step`)
 
 `POST /v2/runs/{id}/lipsync` (needs `dubbed.mp4`). Queued on the app-wide GPU slot; `lipsync/run.sh` picks a GPU
-with no other compute process and ≥ 8 GB free, caps RAM (`LIPSYNC_MEM_MAX`, default 12G) via systemd-run, uses
+with no other compute process (the app's own backend, its parent, is allowed: lip-sync may share its GPU,
+which risks OOM since lip-sync peaks at ~10–11.5 GB next to the backend's ~6 GB) and ≥ 8 GB free, caps RAM (`LIPSYNC_MEM_MAX`, default 12G) via systemd-run, uses
 the LatentSync venv at `/data1/pratyaymishra_data/latentsync/venv`.
 
 1. **Prepass** ([lipsync/prepass.py](lipsync/prepass.py)): reuses `faces.json` (else: PySceneDetect shots, SCRFD

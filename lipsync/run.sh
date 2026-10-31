@@ -5,7 +5,7 @@
 #   lipsync/run.sh worker <run dir> [--only 0,3]
 #   lipsync/run.sh syncscore <run dir>
 # RAM: a systemd scope with MemoryMax (the kernel kills the job, not the machine, if it's exceeded).
-# GPU: the first one with no compute processes on it and at least 8 GB free; refuses to start otherwise.
+# GPU: the first one with no compute processes on it (other than the app's backend) and at least 8 GB free; refuses to start otherwise.
 set -euo pipefail
 VENV=/data1/pratyaymishra_data/latentsync/venv
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -17,7 +17,8 @@ shift
 # started from the app, the environment may lack the user's systemd bus
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 
-BUSY=$(nvidia-smi --query-compute-apps=gpu_bus_id --format=csv,noheader | sort -u)
+# the app's own backend (our parent process) doesn't count as busy: lip-sync may share its GPU
+BUSY=$(nvidia-smi --query-compute-apps=pid,gpu_bus_id --format=csv,noheader | awk -F', ' -v me="$PPID" '$1 != me {print $2}' | sort -u)
 GPU=""
 while IFS=', ' read -r idx bus free; do
   if ! grep -qiF "$bus" <<<"$BUSY" && [ "$free" -ge 8000 ]; then GPU=$idx; break; fi

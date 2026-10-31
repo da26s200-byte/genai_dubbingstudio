@@ -29,12 +29,16 @@ PUNCT_TIMEOUT = 180
 PUNCT_MAX_TOKENS = 16000  # reasoning tokens count toward this too
 PUNCT_MAX_NEW = 0.3  # at most this share of a chunk's words may be new (misheard-word fixes), at least PUNCT_MIN_NEW
 PUNCT_MIN_NEW = 3
+SLOW_PAUSE_S = 1.0  # a merged chunk is slow only with a pause between its pieces at least this long ...
+SLOW_PAUSE_SHARE = 0.2  # ... silence between its pieces at least this share of its span ...
+SLOW_MIN_SPAN_S = 6.0  # ... and a span at least this long (pauses, not words/s: it doesn't depend on the language)
 
 PUNCT_PROMPT = """You clean raw speech-to-text transcripts in {language} before they are translated and dubbed.
 The video is titled: {title}
 
-You get a JSON list of segments in time order with: id, speaker, text and editable. Segments with
-editable=false are context only: never return them. Consecutive segments with the same speaker are parts of one
+You get a JSON list of segments in time order with: id, speaker, text and editable (slow segments also have
+slow=true and "parts": each piece's text, pause_after_s and slow, true where the speaker paused a long time after
+it). Segments with editable=false are context only: never return them. Consecutive segments with the same speaker are parts of one
 continuous turn, split at short pauses.
 
 For every editable segment:
@@ -48,6 +52,17 @@ For every editable segment:
    naturally pauses or ends a sentence. Fix broken contractions (e.g. "didn t" -> "didn't", "that s" ->
    "that's"). If a sentence runs on into the next segment of the same speaker, do NOT end the first one with a
    sentence-ending mark.
+   - Slow speech (editable segments with slow=true): the speaker pauses for a long time mid-sentence (e.g. while
+     writing on a board), and the dub needs stopping points there so text-to-speech pauses with the speaker
+     instead of rushing ahead. Only where a part has slow=true (a long pause after it):
+     (a) Put a comma (",") after that part only if a written comma could stand there. Put NO mark when the part
+         ends in an article, determiner, preposition, auxiliary or conjunction, or when the pause splits a name
+         or noun phrase: never "the, model", "a set of, samples", "bounded by the, supremum", "realization, of,
+         x". Skipping a pause is fine; a wrong comma is not.
+     (b) If the text before that pause is a complete clause and the text after starts a new one (often with
+         "and", "so", "but" or "then"), end the sentence there instead ("." / "।").
+     Elsewhere in a slow segment, punctuate as usual: do not add commas where the speaker did not pause. A part
+     boundary is not a sentence start: never capitalize the word after a comma.
 3. Disfluencies that hurt dubbing: remove hesitation sounds ("uh", "um", "er", "ah", "hmm"), immediate stutters
    and false starts (e.g. "what what do I mean" -> "what do I mean", "why why is why am I" -> "why am I", "it will
    capture it will learn" -> "it will learn"), and filler tics ("right", "okay", "you know", "so basically") tacked
@@ -201,7 +216,31 @@ def merge_chunks(
         if not texts and errors:
             chunk["error"] = "; ".join(errors)
         merged.append(chunk)
+    mark_slow(merged)
     return merged
+
+
+def mark_slow(chunks: list[dict]):
+    """Mark slow speech, in place, from the pauses between a merged chunk's pieces (a word rate would depend on the
+    language): the chunk gets "wps" (logged only), "pause_share" (silence between pieces / span) and "slow" (span
+    >= SLOW_MIN_SPAN_S, a pause >= SLOW_PAUSE_S and pause_share >= SLOW_PAUSE_SHARE); each piece gets "wps",
+    "pause_after" and "slow" (its chunk is slow and the pause after it is >= SLOW_PAUSE_S)."""
+    for c in chunks:
+        subs = [s for s in c.get("sub_chunks") or [] if s.get("text")]
+        gaps = [round(float(b["start"] - a["end"]), 3) for a, b in zip(subs, subs[1:])]
+        span = max(float(c["end"] - c["start"]), 1e-3)
+        words = len((c.get("text_raw") or c.get("text") or "").split())
+        c["wps"] = round(words / span, 2)
+        c["pause_share"] = round(sum(max(g, 0.0) for g in gaps) / span, 3)
+        c["slow"] = bool(
+            words and span >= SLOW_MIN_SPAN_S and gaps and max(gaps) >= SLOW_PAUSE_S
+            and c["pause_share"] >= SLOW_PAUSE_SHARE
+        )
+        for k, s in enumerate(subs):
+            dur = max(float(s["end"] - s["start"]), 1e-3)
+            s["wps"] = round(len((s.get("text_raw") or s.get("text") or "").split()) / dur, 2)
+            s["pause_after"] = gaps[k] if k < len(gaps) else None
+            s["slow"] = c["slow"] and k < len(gaps) and gaps[k] >= SLOW_PAUSE_S
 
 
 class PunctWindowError(RuntimeError):
@@ -216,6 +255,8 @@ def punctuate_chunks(jdir: Path, chunks: list[dict], language: str, title: str =
     (text_edited) are left alone. A chunk the model fails on keeps its text. `progress()` is called after each
     window. chunks.json is written at the end. Raises RuntimeError if there is no OpenRouter key."""
     key = os.environ.get("OPENROUTER_API_KEY", "").strip() or api_key("openrouter")
+    if any("sub_chunks" in c and "slow" not in c for c in chunks):
+        mark_slow(chunks)
     order = [c for c in chunks if c.get("text")]
     todo = [c for c in order if not c.get("punctuated") and not c.get("text_edited")]
     stats = {"model": PUNCT_MODEL, "requests": 0, "attempts": 0, "changed": 0, "dropped": 0, "failed": 0, "raw_dir": jdir / "punctuate_raw"}
@@ -225,6 +266,8 @@ def punctuate_chunks(jdir: Path, chunks: list[dict], language: str, title: str =
         "order": order,
         "pos": {c["id"]: i for i, c in enumerate(order)},
     }
+    stats["slow_chunks"] = sum(1 for c in chunks if c.get("slow"))
+    stats["slow_sub_chunks"] = sum(1 for c in chunks for s in c.get("sub_chunks") or [] if s.get("slow"))
     stats["raw_dir"].mkdir(exist_ok=True)
     try:
         for i in range(0, len(todo), PUNCT_WINDOW):
@@ -241,10 +284,7 @@ def _punctuate_window(window, ctx, stats):
     order, pos = ctx["order"], ctx["pos"]
     first, last = pos[window[0]["id"]], pos[window[-1]["id"]]
     editable = {c["id"] for c in window}
-    items = [
-        {"id": c["id"], "speaker": c["speaker"], "text": c["text"], "editable": c["id"] in editable}
-        for c in order[max(first - PUNCT_CONTEXT, 0) : last + PUNCT_CONTEXT + 1]
-    ]
+    items = [_punct_item(c, c["id"] in editable) for c in order[max(first - PUNCT_CONTEXT, 0) : last + PUNCT_CONTEXT + 1]]
     messages = [
         {"role": "system", "content": ctx["system"]},
         {"role": "user", "content": json.dumps(items, ensure_ascii=False, indent=1)},
@@ -274,6 +314,25 @@ def _punctuate_window(window, ctx, stats):
                 c["text"] = text
                 stats["changed"] += 1
             c["punctuated"] = True
+
+
+def _punct_item(c: dict, editable: bool) -> dict:
+    """One segment as the cleanup model sees it; an editable slow one also gets its parts with the pause after each
+    (slow: a long one), so the model can put stopping points where the speaker paused."""
+    item = {"id": c["id"], "speaker": c["speaker"], "text": c["text"], "editable": editable}
+    if editable and c.get("slow"):
+        item["slow"] = True
+        subs = [s for s in c.get("sub_chunks") or [] if s.get("text")]
+        if len(subs) > 1:
+            item["parts"] = [
+                {
+                    "text": (s.get("text_raw") or s["text"]).strip(),
+                    "pause_after_s": round(float(subs[k + 1]["start"] - s["end"]), 2) if k + 1 < len(subs) else None,
+                    "slow": bool(s.get("slow")),
+                }
+                for k, s in enumerate(subs)
+            ]
+    return item
 
 
 def _light_edit(a: str, b: str) -> bool:

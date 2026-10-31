@@ -113,6 +113,13 @@ MATCHED_PAUSE_SLACK_S = 0.30  # a matched pause grows to at most max(its length,
 MATCH_MIN_RATIO = 0.4  # a TTS pause (not a boundary) pairs with an original pause only if at least this share of its length
 GROWTH_SLACK_S = 0.30  # a matched pause (not a boundary) also grows to at most max(its length + this, ...
 GROWTH_RATIO = 2.0  # ... this times its length), so a short gap between words isn't stretched into a full stop
+SLOW_ORIG_PAUSE_S = 1.0  # in a slow segment (c["slow"]) that fits its slot, only original pauses at least this long (asr.SLOW_PAUSE_S) get the slow rules:
+SLOW_MATCH_REF_MAX_S = 0.75  # ... _pairable caps o["dur"] at this when checking MATCH_MIN_RATIO, so a 0.3 s TTS comma pause can pair with it ...
+SLOW_PAIR_TOLERANCE = 0.08  # ... if within this in speech progress (tighter than PROGRESS_TOLERANCE, as the length check is looser) ...
+SLOW_STRETCH_MAX = 3.0  # ... and a matched pause may grow to the original's + slack, capped at this (no GROWTH_RATIO cap);
+# all a slow segment's pauses together grow by at most the original's total pause time in it
+SLOW_UNMATCHED_STRETCH_WEIGHT = 0.25  # in a slow segment, unmatched TTS pauses in the tail absorb more leftover time ...
+SLOW_UNMATCHED_STRETCH_MAX_S = 1.20  # ... up to this cap
 SPEED_PENALTY = 0.5  # alignment score lost per 1x between a stretch's speed and the segment's
 FIT_DESCRIPTION = (
     f"Each segment on its own: its TTS clip's edge silence trimmed, matched in loudness to the original speaker, "
@@ -196,8 +203,11 @@ def _fit_prepare(jdir: Path, c: dict, orig, orig_sr, ffmpeg_bin: str) -> dict:
 
 def _fit_one(c: dict, prep: dict, floor: float, ffmpeg_bin: str):
     """A prepared chunk fitted alone: sped up just enough to fit its slot, at least `floor`, at most MAX_SPEED,
-    its pauses aligned (_cadence_fill). Returns (audio, its "dub" record)."""
+    its pauses aligned (_cadence_fill). A slow chunk (c["slow"]) that already fits isn't held to the floor.
+    Returns (audio, its "dub" record)."""
     plan = prep["plan"]
+    if c.get("slow") and plan["needed"] <= 1.0:
+        floor = 1.0
     speed = min(max(plan["needed"], floor), MAX_SPEED)
     y, segs, info = _cadence_fill(plan["block"], plan, speed, floor, ffmpeg_bin)
     return y, {
@@ -228,6 +238,9 @@ def _dub_summary(chunks: list[dict]) -> dict:
         "median_speed": float(np.median(speeds)) if speeds else None,
         "max_speed": speeds[-1] if speeds else None,
         "matched_pauses": sum(d.get("matched_pauses", 0) for d in dubs),
+        "slow_fitted": sum(1 for d in dubs if d.get("slow")),
+        "relaxed_pairs": sum(d.get("relaxed_pairs", 0) for d in dubs),
+        "max_pause_added": max((d.get("max_pause_added", 0) for d in dubs), default=0),
     }
 
 
@@ -344,7 +357,7 @@ def _cadence_pauses(voiced, min_s, bounds):
     )
 
 
-def _cadence_match(tpauses, opauses, tol=PROGRESS_TOLERANCE):
+def _cadence_match(tpauses, opauses, tol=PROGRESS_TOLERANCE, slow=False):
     """Sets each TTS pause's y: for a boundary, the original's pause at the same boundary; for any other, the
     original pause closest in speech progress, if within `tol` and of similar length (_pairable; else None:
     unmatched)."""
@@ -352,7 +365,7 @@ def _cadence_match(tpauses, opauses, tol=PROGRESS_TOLERANCE):
         if q["k"] is not None:
             q["y"] = next((o["dur"] for o in opauses if o["k"] == q["k"]), None)
             continue
-        near = [o for o in opauses if o["k"] is None and _pairable(q, o, tol)]
+        near = [o for o in opauses if o["k"] is None and _pairable(q, o, tol, slow)]
         q["y"] = min(near, key=lambda o: _progress_diff(q, o))["dur"] if near else None
     return tpauses
 
@@ -363,7 +376,8 @@ def _cadence_plan(u, clips, orig, orig_sr):
     their speech progress; and, when the unit is longer than its span, every unmatched TTS pause longer than
     UNMATCHED_TTS_PAUSE_THRESH_S shrunk to UNMATCHED_TTS_PAUSE_FLOOR_S (silence taken from its middle). Returns
     {block, voiced, owner (segment index per frame, -1 in a gap), tpauses, opauses, span, lead (the original's silence before its first word),
-    needed (speed), compressed (seconds, per segment), tol (the progress window)}."""
+    needed (speed), compressed (seconds, per segment), tol (the progress window), slow (a segment is slow and the
+    unit fits its span without a speed-up: the slow pairing / stretch rules)}."""
     hop = int(round(DUB_SR * PAUSE_FRAME))
     t0 = float(u[0]["start"])
     span = float(u[-1]["end"]) - t0
@@ -395,8 +409,9 @@ def _cadence_plan(u, clips, orig, orig_sr):
         obounds.append((a, b))
     lead = float(np.argmax(ov)) * PAUSE_FRAME if ov.any() else 0.0
     opauses = _cadence_pauses(ov, ORIG_PAUSE_MIN_S, obounds)
+    slow = any(c.get("slow") for c in u) and len(voiced) * PAUSE_FRAME <= span
     tol = PROGRESS_TOLERANCE
-    tpauses = _cadence_match(_cadence_pauses(voiced, TTS_PAUSE_CANDIDATE_S, bounds), opauses, tol)
+    tpauses = _cadence_match(_cadence_pauses(voiced, TTS_PAUSE_CANDIDATE_S, bounds), opauses, tol, slow)
 
     compressed = [0.0] * len(u)
     if len(voiced) * PAUSE_FRAME > span:  # it needs a speed-up: shrink the pauses the original doesn't have
@@ -411,7 +426,7 @@ def _cadence_plan(u, clips, orig, orig_sr):
             idx = np.concatenate([[0], np.cumsum(keep)])
             bounds = [(int(idx[a]), int(idx[b])) for a, b in bounds]
             frames, voiced, owner = frames[keep], voiced[keep], owner[keep]
-            tpauses = _cadence_match(_cadence_pauses(voiced, TTS_PAUSE_CANDIDATE_S, bounds), opauses, tol)
+            tpauses = _cadence_match(_cadence_pauses(voiced, TTS_PAUSE_CANDIDATE_S, bounds), opauses, tol, slow)
 
     return {
         "block": frames.ravel(),
@@ -424,6 +439,7 @@ def _cadence_plan(u, clips, orig, orig_sr):
         "needed": _fit_speed(len(voiced) * PAUSE_FRAME, span),
         "compressed": compressed,
         "tol": tol,
+        "slow": slow,
     }
 
 
@@ -438,11 +454,15 @@ def _cadence_fill(block, plan, speed, floor, ffmpeg_bin, max_speed=MAX_SPEED):
     3. Time still missing at the end goes to the pauses after the last anchor: boundary gaps back toward the
        original's, matched pauses toward theirs (at most STRETCH_MAX), then by k * w (k solved by bisection):
        w = max(x, y)^2 up to _matched_cap for matched pauses, UNMATCHED_STRETCH_WEIGHT * x^2 up to
-       UNMATCHED_STRETCH_MAX_S for unmatched ones. What none of them can take stays as silence at the end.
+       UNMATCHED_STRETCH_MAX_S for unmatched ones (SLOW_UNMATCHED_STRETCH_WEIGHT / _MAX_S in a slow plan). What none of them can take stays as silence at the end.
     Silence goes in the middle of each pause. Returns (audio, per segment {duration, matched}, {stretched,
     restored, end_gap, onset})."""
     sr, hop = DUB_SR, int(round(DUB_SR * PAUSE_FRAME))
     tp, op, span, tol = plan["tpauses"], plan["opauses"], plan["span"], plan["tol"]
+    slow = plan.get("slow", False)
+    budget = int(round(sum(o["dur"] for o in op) * sr)) if slow else None  # samples the pauses may grow by, in all
+    un_w = SLOW_UNMATCHED_STRETCH_WEIGHT if slow else UNMATCHED_STRETCH_WEIGHT
+    un_max = SLOW_UNMATCHED_STRETCH_MAX_S if slow else UNMATCHED_STRETCH_MAX_S
     total = len(plan["voiced"]) * PAUSE_FRAME
     n_block = len(block)
     y = _ffmpeg_pcm(ffmpeg_bin, block, sr, sr, _atempo_chain(speed)) if speed > 1.0 else block
@@ -478,7 +498,7 @@ def _cadence_fill(block, plan, speed, floor, ffmpeg_bin, max_speed=MAX_SPEED):
         for i, q in enumerate(tp)
         for j, o in enumerate(op)
         if (q["k"] is not None and q["k"] == o["k"])
-        or (q["k"] is None and o["k"] is None and _pairable(q, o, tol))
+        or (q["k"] is None and o["k"] is None and _pairable(q, o, tol, slow))
     ]
     best = {}  # (i, j) -> (score of the best sequence ending there, previous anchor)
     for i, j in cands:
@@ -510,9 +530,11 @@ def _cadence_fill(block, plan, speed, floor, ffmpeg_bin, max_speed=MAX_SPEED):
     for i, j in anchors:
         ps, pe = at(tp[i]["a"]), at(tp[i]["b"])
         cur = (pe - ps) / sr
-        cap = _matched_cap(cur, op[j]["dur"], tp[i]["k"] is not None)
+        cap = _matched_cap(cur, op[j]["dur"], tp[i]["k"] is not None, slow)
         want = min(max(op[j]["b"] * pf - (lead_n + ps + added) / sr, cur), max(cur, cap))
         n = int(round((want - cur) * sr))
+        if budget is not None:
+            n = min(n, budget - added)
         if n > 0:
             inserts.append(((ps + pe) // 2, n))
             added += n
@@ -520,6 +542,8 @@ def _cadence_fill(block, plan, speed, floor, ffmpeg_bin, max_speed=MAX_SPEED):
 
     # 3. what's still missing goes to the pauses after the last anchor
     missing = span - (lead_n + len(y) + added) / sr
+    if budget is not None:
+        missing = min(missing, (budget - added) / sr)
     tail = list(range(anchors[-1][0] + 1 if anchors else 0, len(tp)))
     if missing > PAUSE_FRAME and tail:
         cur = {i: (at(tp[i]["b"]) - at(tp[i]["a"])) / sr for i in tail}
@@ -535,16 +559,16 @@ def _cadence_fill(block, plan, speed, floor, ffmpeg_bin, max_speed=MAX_SPEED):
                 missing -= need * s
 
         matched = [i for i in tail if tp[i]["y"] is not None]
-        cap = {i: _matched_cap(cur[i], tp[i]["y"], tp[i]["k"] is not None) for i in matched}
+        cap = {i: _matched_cap(cur[i], tp[i]["y"], tp[i]["k"] is not None, slow) for i in matched}
         give({i: max(min(tp[i]["y"], cap[i]) - cur[i], 0.0) for i in matched if tp[i]["k"] is not None})
         give({i: max(min(tp[i]["y"], cap[i]) - cur[i], 0.0) for i in matched if tp[i]["k"] is None})
         w = {
-            i: max(cur[i], tp[i]["y"]) ** 2 if tp[i]["y"] is not None else UNMATCHED_STRETCH_WEIGHT * cur[i] ** 2
+            i: max(cur[i], tp[i]["y"]) ** 2 if tp[i]["y"] is not None else un_w * cur[i] ** 2
             for i in tail
         }
         room = {
             i: max(
-                (cap[i] if tp[i]["y"] is not None else UNMATCHED_STRETCH_MAX_S)
+                (cap[i] if tp[i]["y"] is not None else un_max)
                 - cur[i] - add[i],
                 0.0,
             )
@@ -585,6 +609,9 @@ def _cadence_fill(block, plan, speed, floor, ffmpeg_bin, max_speed=MAX_SPEED):
             "matched": sum(1 for i, _ in anchors if tp[i]["k"] is None and owner[tp[i]["a"]] == s),
         })
     info = {
+        "slow": slow,
+        "relaxed_pairs": sum(1 for i, j in anchors if tp[i]["k"] is None and _relaxed(tp[i], op[j], tol)),
+        "max_pause_added": round(max((n for _, n in inserts), default=0) / sr, 3),
         "stretched": round(sum(n for _, n in inserts) / sr, 3),
         "restored": round(restored / sr, 3),
         "end_gap": round(max(span - len(out) / sr, 0.0), 3),
@@ -593,10 +620,20 @@ def _cadence_fill(block, plan, speed, floor, ffmpeg_bin, max_speed=MAX_SPEED):
     return out, segs, info
 
 
-def _pairable(q, o, tol=PROGRESS_TOLERANCE):
+def _pairable(q, o, tol=PROGRESS_TOLERANCE, slow=False):
     """Cadence: whether TTS pause q (not a boundary) may pair with original pause o: within `tol` in speech
-    progress (_progress_diff), and q at least MATCH_MIN_RATIO of o's length."""
-    return _progress_diff(q, o) <= tol and q["dur"] >= MATCH_MIN_RATIO * o["dur"]
+    progress (_progress_diff), and q at least MATCH_MIN_RATIO of o's length. If `slow`, also when o is at least
+    SLOW_ORIG_PAUSE_S, within SLOW_PAIR_TOLERANCE and q at least MATCH_MIN_RATIO of SLOW_MATCH_REF_MAX_S (a short
+    comma pause pairs with a speaker's multi-second pause)."""
+    d = _progress_diff(q, o)
+    if d <= tol and q["dur"] >= MATCH_MIN_RATIO * o["dur"]:
+        return True
+    return slow and o["dur"] >= SLOW_ORIG_PAUSE_S and d <= SLOW_PAIR_TOLERANCE and q["dur"] >= MATCH_MIN_RATIO * SLOW_MATCH_REF_MAX_S
+
+
+def _relaxed(q, o, tol=PROGRESS_TOLERANCE):
+    """Cadence: whether q and o pair only by the slow rule (_pairable)."""
+    return _pairable(q, o, tol, True) and not _pairable(q, o, tol)
 
 
 def _progress_diff(q, o):
@@ -604,9 +641,12 @@ def _progress_diff(q, o):
     return abs(q["p"] - o["p"])
 
 
-def _matched_cap(x, y, boundary=True):
+def _matched_cap(x, y, boundary=True, slow=False):
     """Cadence: the longest a TTS pause of length x, matched to an original pause of length y, may grow to. A
-    pause that isn't a boundary also grows to at most max(x + GROWTH_SLACK_S, GROWTH_RATIO * x)."""
+    pause that isn't a boundary also grows to at most max(x + GROWTH_SLACK_S, GROWTH_RATIO * x), unless `slow` and
+    y is at least SLOW_ORIG_PAUSE_S: then to the original's + slack, up to SLOW_STRETCH_MAX."""
+    if slow and y >= SLOW_ORIG_PAUSE_S:
+        return min(max(x, y) + MATCHED_PAUSE_SLACK_S, SLOW_STRETCH_MAX)
     cap = min(max(x, y) + MATCHED_PAUSE_SLACK_S, STRETCH_MAX)
     return cap if boundary else min(cap, max(x + GROWTH_SLACK_S, GROWTH_RATIO * x))
 
