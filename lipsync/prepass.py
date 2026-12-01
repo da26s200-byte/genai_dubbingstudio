@@ -77,6 +77,7 @@ import re
 import resource
 import subprocess
 import sys
+import os
 import threading
 import time
 from pathlib import Path
@@ -88,8 +89,9 @@ import torch
 from scipy.io import wavfile
 from scipy.ndimage import median_filter
 
-LATENTSYNC = Path("/data1/pratyaymishra_data/latentsync")
-FFMPEG = str(LATENTSYNC / "venv/bin/ffmpeg")
+# LatentSync repo, Light-ASD repo and their venv (built by setup.sh); run.sh exports LATENTSYNC_DIR
+LATENTSYNC = Path(os.environ.get("LATENTSYNC_DIR") or Path(__file__).resolve().parent.parent / "third_party/latentsync")
+FFMPEG = os.environ.get("LIPSYNC_FFMPEG") or __import__("imageio_ffmpeg").get_ffmpeg_exe()
 INSIGHTFACE_ROOT = str(LATENTSYNC / "LatentSync/checkpoints/auxiliary")  # models/buffalo_l, as LatentSync uses
 LIGHT_ASD = LATENTSYNC / "Light-ASD"
 ASD_WEIGHTS = LIGHT_ASD / "weight/finetuning_TalkSet.model"

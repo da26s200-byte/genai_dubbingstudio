@@ -59,58 +59,37 @@ the new audio. You can check and change every step in the browser before moving 
 
 ### Requirements
 
-- Linux with NVIDIA GPU(s). The backend models need about 6 GB of VRAM. Lip-sync needs a GPU with at least 8 GB
-  free and peaks at about 10–11.5 GB.
-- `ffmpeg` on the `PATH`.
-- `systemd-run --user`, which lip-sync uses to cap its RAM.
-- Python 3.10.
+- Linux with NVIDIA GPU(s) and a CUDA 12.8-capable driver. The backend models need about 6 GB of VRAM. Lip-sync
+  needs a GPU with at least 8 GB free and peaks at about 10–11.5 GB.
+- Python 3.10 (with `venv`), `git`, `ffmpeg`, and a C compiler (InsightFace builds an extension).
+- Optional: `systemd-run --user`, which lip-sync uses to cap its RAM (without it lip-sync runs uncapped).
 - API access: Bodhan (ASR, translation, TTS), OpenRouter and Hugging Face.
 
-### 1. Backend environment
-
-The repo has no `requirements.txt` yet. The backend venv (`venv/`) was built with roughly these packages:
+### 1. Environments and models: `setup.sh`
 
 ```bash
-python3.10 -m venv venv
-source venv/bin/activate
-pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu128
-pip install fastapi uvicorn python-multipart requests numpy scipy soundfile librosa \
-            transformers accelerate pyyaml ml-collections imageio-ffmpeg yt-dlp \
-            melband-roformer-infer
+HF_TOKEN=<token> ./setup.sh          # everything
+./setup.sh --no-lipsync              # backend only (no faces step, no lip-sync)
+./setup.sh --no-models               # environments only
+./setup.sh --models-only             # weights only
 ```
 
-### 2. Model weights
+It is safe to re-run; it skips what is already there. It builds:
 
-Put the local checkpoints in `models/`. The folder is gitignored and the backend does not download them:
+- `venv/`: the backend venv, from [requirements.txt](requirements.txt).
+- `models/`: Mel-Band RoFormer vocals and crowd checkpoints and audeering wav2vec2 age-gender.
+  `nvidia/Nemotron-3-Diarization` goes into the Hugging Face cache (`HF_HOME`).
+- `third_party/latentsync/` (or `$LATENTSYNC_DIR`): the LatentSync 1.5 and Light-ASD repos at pinned commits,
+  their own venv from [lipsync/requirements.txt](lipsync/requirements.txt) (its pins clash with the backend's),
+  and their checkpoints (LatentSync UNet, Whisper-tiny, SyncNet, S3FD, InsightFace `buffalo_l`, SD VAE).
 
-```
-models/
-  melband-roformer-kim-vocals/                       # vocal separation
-  roformer-model-mel-roformer-crowd-aufr33-viperx/   # crowd / laughter separation
-  wav2vec2-age-gender/                               # audeering wav2vec2 age-gender
-```
+All three are gitignored. Without the lip-sync environment, the faces step fails without stopping the run (the
+audio-only diarization is kept), and lip-sync is unavailable.
 
-`nvidia/Nemotron-3-Diarization` is fetched from Hugging Face on first use, so it needs `HF_TOKEN`.
+### 2. Keys
 
-### 3. Lip-sync environment (optional)
-
-Face analysis and lip-sync run in a separate venv, because LatentSync, InsightFace and ONNX Runtime need
-different versions from the backend. [lipsync/run.sh](lipsync/run.sh) expects:
-
-```
-/data1/pratyaymishra_data/latentsync/
-  venv/          # LatentSync requirements + insightface, onnxruntime-gpu, scenedetect, DeepCache, python_speech_features
-  LatentSync/    # LatentSync 1.5 repo with checkpoints/
-  Light-ASD/     # active-speaker detection
-```
-
-To put it somewhere else, change `VENV` in `lipsync/run.sh` and the paths in `lipsync/*.py`. Without this
-environment, the faces step fails without stopping the run (the audio-only diarization is kept), and lip-sync is
-unavailable.
-
-### 4. Keys
-
-Both key files are gitignored. Environment variables take precedence over them.
+Copy [bodhan.txt.example](bodhan.txt.example) to `bodhan.txt` and [keys.txt.example](keys.txt.example) to `keys.txt`,
+then fill them in. Both key files are gitignored. Environment variables take precedence over them.
 
 `bodhan.txt`:
 ```
@@ -127,7 +106,7 @@ hf - <hugging face token>
 ```
 or set `HF_TOKEN`.
 
-### 5. Run
+### 3. Run
 
 ```bash
 ./run_app.sh

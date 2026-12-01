@@ -2,7 +2,7 @@
 # What this file does, in plain English
 #
 # This wrapper script launches one visual / lip-sync step (`faces`, `prepass`, `worker`, or `syncscore`) as an
-# isolated subprocess inside the LatentSync virtual environment (`/data1/pratyaymishra_data/latentsync/venv`),
+# isolated subprocess inside the LatentSync virtual environment (`$LATENTSYNC_DIR/venv`, default `third_party/latentsync/venv`),
 # pinned to a qualified GPU and jailed inside a hard system RAM limit (`systemd-run --user --scope`).
 #
 # How the script works and why:
@@ -25,8 +25,10 @@
 # RAM: a systemd scope with MemoryMax (the kernel kills the job, not the machine, if it's exceeded).
 # GPU: the first one with no compute processes on it (other than the app's backend) and at least 8 GB free; refuses to start otherwise.
 set -euo pipefail
-VENV=/data1/pratyaymishra_data/latentsync/venv
 HERE=$(cd "$(dirname "$0")" && pwd)
+# LatentSync, Light-ASD and their venv (setup.sh builds them here); override with LATENTSYNC_DIR
+export LATENTSYNC_DIR=${LATENTSYNC_DIR:-$(cd "$HERE/.." && pwd)/third_party/latentsync}
+VENV=$LATENTSYNC_DIR/venv
 MEM_MAX=${LIPSYNC_MEM_MAX:-12G}
 STEP=$1
 shift
@@ -44,6 +46,13 @@ done < <(nvidia-smi --query-gpu=index,pci.bus_id,memory.free --format=csv,nohead
 [ -n "$GPU" ] || { echo "no free GPU (every GPU has other processes or < 8 GB free)" >&2; exit 1; }
 echo "$STEP: GPU $GPU, RAM cap $MEM_MAX" >&2
 
-exec systemd-run --user --scope --quiet -p MemoryMax="$MEM_MAX" -p MemorySwapMax=0 \
+# no user systemd (e.g. in a container): run without the RAM cap; give the container a memory limit instead
+CAP=(systemd-run --user --scope --quiet -p MemoryMax="$MEM_MAX" -p MemorySwapMax=0)
+if ! systemd-run --user --scope --quiet true 2>/dev/null; then
+  CAP=(); echo "$STEP: systemd-run --user unavailable, no RAM cap" >&2
+fi
+TIME=(/usr/bin/time -v); [ -x /usr/bin/time ] || TIME=()
+
+exec "${CAP[@]}" \
   env PATH="$VENV/bin:$PATH" CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$GPU" HF_HUB_OFFLINE=1 \
-  /usr/bin/time -v "$VENV/bin/python" "$HERE/$STEP.py" "$@"
+  "${TIME[@]}" "$VENV/bin/python" "$HERE/$STEP.py" "$@"

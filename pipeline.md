@@ -187,8 +187,8 @@ Pending `retranslate` chunks are translated first.
 
 `POST /v2/runs/{id}/lipsync` (needs `dubbed.mp4`). Queued on the app-wide GPU slot; `lipsync/run.sh` picks a GPU
 with no other compute process (the app's own backend, its parent, is allowed: lip-sync may share its GPU,
-which risks OOM since lip-sync peaks at ~10–11.5 GB next to the backend's ~6 GB) and ≥ 8 GB free, caps RAM (`LIPSYNC_MEM_MAX`, default 12G) via systemd-run, uses
-the LatentSync venv at `/data1/pratyaymishra_data/latentsync/venv`.
+which risks OOM since lip-sync peaks at ~10–11.5 GB next to the backend's ~6 GB) and ≥ 8 GB free, caps RAM (`LIPSYNC_MEM_MAX`, default 12G) via systemd-run (no cap, with a warning, where `systemd-run --user` is
+unavailable), uses the LatentSync venv at `$LATENTSYNC_DIR/venv` (default `third_party/latentsync/venv`).
 
 1. **Prepass** ([lipsync/prepass.py](lipsync/prepass.py)): reuses `faces.json` (else: PySceneDetect shots, SCRFD
    faces, tracks, ArcFace people, Light-ASD scores at 25 fps); assigns speakers to people; builds speaking ranges
@@ -285,4 +285,4 @@ Downloads: `GET /download/{run_id}/{input|vocals|bg_noise|dubbed_audio|dubbed_vo
 | Hugging Face | Nemotron diarization weights | `HF_TOKEN` |
 
 Local models: `models/` (RoFormer vocals + crowd, wav2vec2 age-gender, …), LatentSync / Light-ASD under
-`/data1/pratyaymishra_data/latentsync/`.
+`$LATENTSYNC_DIR` (default `third_party/latentsync/`). All of them are fetched by `setup.sh`.
