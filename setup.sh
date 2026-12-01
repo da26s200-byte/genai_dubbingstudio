@@ -68,6 +68,11 @@ fi
 if [ "$MODELS" = 1 ]; then
   step "backend models: $ROOT/models"
   mkdir -p models
+  # melband-roformer-infer's upstream GitHub URL for the crowd config returns 404; seed it from configs/
+  CROWD_DIR=models/roformer-model-mel-roformer-crowd-aufr33-viperx
+  CROWD_CFG=mel_band_roformer_crowd_aufr33_viperx_sdr_8.7144_config.yaml
+  mkdir -p "$CROWD_DIR"
+  [ -f "$CROWD_DIR/$CROWD_CFG" ] || cp "configs/$CROWD_CFG" "$CROWD_DIR/$CROWD_CFG"
   venv/bin/python - <<'EOF'
 import os
 from pathlib import Path
