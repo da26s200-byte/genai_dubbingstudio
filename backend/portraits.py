@@ -18,13 +18,14 @@
 # - `match`: Sums the duration of clear pieces for each `(speaker, person)` pair and greedily assigns each speaker
 #   the `person` with the most clear speaking seconds (requiring at least `VOTE_MIN_S = 2.0 s`), enforcing a one-to-one
 #   mapping (`taken`) so two speakers are never given the same person's face.
-# - `_frames`, `_grab`, `_crop`, and `_sharpness`: Once a speaker is matched to a person's clear pieces, `_frames`
-#   collects up to `CANDIDATES` (6) candidate `(track, frame)` pairs—picking the midpoint frame and the largest-bbox
-#   frame from each piece, sorted largest-face-first. For each candidate, `_grab` extracts the exact video frame as
-#   an RGB image via `ffmpeg`, `_crop` cuts a square around the face box (padded by `PAD = 1.7` for hair and chin and
-#   shifted slightly upward by `LIFT = 0.06` so the eyes and forehead are centered) and resizes it to `SIZE` (128 px)
-#   with Lanczos resampling, and `_sharpness` computes the variance of the discrete Laplacian on the grayscale crop
-#   so blurry or motion-smeared frames are rejected in favor of the sharpest frame.
+# - `_frames`, `_grab_crop`, `_sharpness`, and `_save_jpg`: Once a speaker is matched to a person's clear pieces,
+#   `_frames` collects up to `CANDIDATES` (6) candidate `(track, frame)` pairs—picking the midpoint frame and the
+#   largest-bbox frame from each piece, sorted largest-face-first. For each candidate, `_grab_crop` uses `ffmpeg` to
+#   extract the frame, crop a square around the face box (padded by `PAD = 1.7` for hair and chin and shifted slightly
+#   upward by `LIFT = 0.06` so the eyes and forehead are centered), and resize it to `SIZE` (128 px) with Lanczos
+#   resampling as raw RGB24 bytes. `_sharpness` computes the variance of the discrete Laplacian on the luminance so
+#   blurry or motion-smeared frames are rejected in favor of the sharpest frame, and `_save_jpg` encodes the winner to
+#   JPEG via `ffmpeg`.
 # - `build`, `clear`, `load`, `path`, and `main`: `build` writes all crops and `index.json` into a temporary
 #   `portraits.tmp` directory and atomically renames it to `portraits` (recording `"error"` in `index.json` instead
 #   of raising if anything fails, so portrait generation never breaks diarization). `load` returns `{speaker: mtime}`
@@ -46,7 +47,6 @@ Old runs: python -m backend.portraits [run id ...] (default: every run in storag
 first gets one (lipsync/run.sh faces, needs a free GPU); its turns are left as they are.
 """
 
-import io
 import json
 import shutil
 import subprocess
@@ -54,7 +54,6 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
 
 DIR = "portraits"
 SIZE = 128  # px, square
@@ -131,31 +130,44 @@ def _frames(pieces):
     return [(tracks[tid], f) for tid, f in sorted(cands, key=height, reverse=True)[:CANDIDATES]]
 
 
-def _grab(video, t_s, ffmpeg_bin):
+def _grab_crop(video, t_s, box, ffmpeg_bin):
+    """Grab one frame at t_s, crop a square around box (padded, lifted, kept inside frame) and scale to SIZE px."""
+    x1, y1, x2, y2 = box
+    raw_side = PAD * max(x2 - x1, y2 - y1)
+    cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+    side = f"min({raw_side:.3f},min(iw,ih))"
+    vf = (
+        f"crop=w='{side}':h='{side}'"
+        f":x='clip({cx:.3f}-out_w/2,0,iw-out_w)'"
+        f":y='clip({cy:.3f}-{LIFT}*out_h-out_h/2,0,ih-out_h)',"
+        f"scale={SIZE}:{SIZE}:flags=lanczos"
+    )
     p = subprocess.run(
         [ffmpeg_bin, "-v", "error", "-ss", f"{t_s:.3f}", "-i", str(video), "-frames:v", "1",
-         "-f", "image2pipe", "-vcodec", "png", "-"],
+         "-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
         capture_output=True,
     )
-    if p.returncode or not p.stdout:
+    expected = SIZE * SIZE * 3
+    if p.returncode or len(p.stdout) != expected:
         raise RuntimeError(f"ffmpeg couldn't read the frame at {t_s:.2f} s: {p.stderr.decode()[-300:]}")
-    return Image.open(io.BytesIO(p.stdout)).convert("RGB")
+    return np.frombuffer(p.stdout, dtype=np.uint8).reshape(SIZE, SIZE, 3)
 
 
-def _crop(img, box):
-    """A square around the face box, padded and lifted, kept inside the frame, at SIZE px."""
-    x1, y1, x2, y2 = box
-    side = min(PAD * max(x2 - x1, y2 - y1), img.width, img.height)
-    cx, cy = (x1 + x2) / 2, (y1 + y2) / 2 - LIFT * side
-    left = min(max(cx - side / 2, 0), img.width - side)
-    top = min(max(cy - side / 2, 0), img.height - side)
-    return img.resize((SIZE, SIZE), Image.LANCZOS, box=(left, top, left + side, top + side))
-
-
-def _sharpness(img):
-    g = np.asarray(img.convert("L"), float)
+def _sharpness(rgb):
+    g = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
     lap = 4 * g[1:-1, 1:-1] - g[:-2, 1:-1] - g[2:, 1:-1] - g[1:-1, :-2] - g[1:-1, 2:]
     return float(lap.var())
+
+
+def _save_jpg(rgb, out_path, ffmpeg_bin):
+    p = subprocess.run(
+        [ffmpeg_bin, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+         "-s", f"{SIZE}x{SIZE}", "-i", "-", "-frames:v", "1", "-q:v", "3", str(out_path)],
+        input=rgb.tobytes(),
+        capture_output=True,
+    )
+    if p.returncode or not out_path.is_file():
+        raise RuntimeError(f"ffmpeg couldn't write {out_path.name}: {p.stderr.decode()[-300:]}")
 
 
 def build(jdir: Path, video: Path, ffmpeg_bin: str) -> dict:
@@ -171,11 +183,11 @@ def build(jdir: Path, video: Path, ffmpeg_bin: str) -> dict:
         for spk, (person, secs, pieces) in sorted(match(turns, faces).items()):
             best = None
             for t, f in _frames(pieces):
-                crop = _crop(_grab(video, f / faces["fps"], ffmpeg_bin), t["boxes"][f - t["f0"]])
+                crop = _grab_crop(video, f / faces["fps"], t["boxes"][f - t["f0"]], ffmpeg_bin)
                 sharp = _sharpness(crop)
                 if best is None or sharp > best[0]:
                     best = (sharp, crop, f)
-            best[1].save(tmp / f"{spk}.jpg", quality=88)
+            _save_jpg(best[1], tmp / f"{spk}.jpg", ffmpeg_bin)
             index[str(spk)] = {"person": person, "seconds": round(secs, 2), "frame": best[2]}
     except Exception as exc:
         shutil.rmtree(tmp)
